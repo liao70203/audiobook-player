@@ -76,6 +76,167 @@ const idb = (() => {
   };
 })();
 
+/* ---------------- Google 雲端硬碟 ---------------- */
+// 以 OAuth 隱含授權（重新導向）取得 1 小時的唯讀存取權杖；不需要彈出視窗，iPhone 主畫面 App 也能用。
+class DriveAuthError extends Error {}
+const drive = {
+  cfg: window.TINGSHU_CONFIG || {},
+  SCOPE: 'https://www.googleapis.com/auth/drive.readonly',
+  API: 'https://www.googleapis.com/drive/v3/',
+  ids: null,            // { root, books, bookFolders: {name: id} }
+  files: new Map(),     // bookId -> Map(fileName -> fileId)
+  blobs: new Map(),     // `${bookId}/${i}` -> Promise<Blob>（目前章與下一章）
+  get enabled() { return !!this.cfg.googleClientId; },
+  get redirectUri() { return location.origin + location.pathname.replace(/index\.html$/, ''); },
+  token() {
+    const t = store.get('gdrive', null);
+    return t && t.exp > Date.now() + 60000 ? t.token : null;
+  },
+  connected() { return !!store.get('gdrive', null); },
+  login() {
+    const nonce = Math.random().toString(36).slice(2);
+    sessionStorage.setItem('gdrive-state', nonce);
+    const p = new URLSearchParams({
+      client_id: this.cfg.googleClientId, redirect_uri: this.redirectUri, response_type: 'token',
+      scope: this.SCOPE, include_granted_scopes: 'true', state: nonce,
+    });
+    const hint = store.get('gdrive-hint', null);
+    if (hint) p.set('login_hint', hint);
+    saveProgress();
+    location.href = 'https://accounts.google.com/o/oauth2/v2/auth?' + p;
+  },
+  handleRedirect() {
+    if (!location.hash.includes('access_token') && !location.hash.includes('error=')) return null;
+    const h = new URLSearchParams(location.hash.slice(1));
+    history.replaceState(null, '', location.pathname + location.search);
+    if (h.get('error')) return '登入未完成：' + h.get('error');
+    if (h.get('state') !== sessionStorage.getItem('gdrive-state')) return '登入驗證失敗，請再試一次';
+    sessionStorage.removeItem('gdrive-state');
+    store.set('gdrive', { token: h.get('access_token'), exp: Date.now() + (+h.get('expires_in') || 3600) * 1000 });
+    return 'ok';
+  },
+  logout() {
+    const t = store.get('gdrive', null);
+    if (t) fetch('https://oauth2.googleapis.com/revoke?token=' + encodeURIComponent(t.token), { method: 'POST' }).catch(() => {});
+    localStorage.removeItem('gdrive'); localStorage.removeItem('gdrive-ids');
+    this.ids = null; this.files.clear(); this.blobs.clear();
+  },
+  async req(path, params = {}, as = 'json') {
+    const tok = this.token();
+    if (!tok) throw new DriveAuthError('雲端硬碟連線已過期');
+    const r = await fetch(this.API + path + '?' + new URLSearchParams(params), { headers: { Authorization: 'Bearer ' + tok } });
+    if (r.status === 401) { const t = store.get('gdrive', {}); t.exp = 0; store.set('gdrive', t); throw new DriveAuthError('雲端硬碟連線已過期'); }
+    if (!r.ok) throw new Error(`雲端硬碟回應 ${r.status}`);
+    return as === 'json' ? r.json() : as === 'text' ? r.text() : r.blob();
+  },
+  q: (s) => s.replace(/\\/g, '\\\\').replace(/'/g, "\\'"),
+  async list(q, fields = 'files(id,name,mimeType)') {
+    const out = [];
+    let pageToken;
+    do {
+      const r = await this.req('files', { q: q + ' and trashed=false', fields: 'nextPageToken,' + fields, pageSize: 1000, ...(pageToken ? { pageToken } : {}) });
+      out.push(...r.files); pageToken = r.nextPageToken;
+    } while (pageToken);
+    return out;
+  },
+  FOLDER: "mimeType='application/vnd.google-apps.folder'",
+  async resolve() {
+    if (this.ids) return this.ids;
+    const cached = store.get('gdrive-ids', null);
+    if (cached) return (this.ids = cached);
+    const roots = await this.list(`name='${this.q(this.cfg.driveRootFolder)}' and ${this.FOLDER}`);
+    if (!roots.length) throw new Error(`雲端硬碟裡找不到「${this.cfg.driveRootFolder}」資料夾`);
+    for (const root of roots) {
+      const books = await this.list(`'${root.id}' in parents and name='books' and ${this.FOLDER}`);
+      if (books.length) { this.ids = { root: root.id, books: books[0].id }; break; }
+    }
+    if (!this.ids) throw new Error(`「${this.cfg.driveRootFolder}」裡沒有 books 資料夾`);
+    store.set('gdrive-ids', this.ids);
+    return this.ids;
+  },
+  async library() {
+    let ids = await this.resolve();
+    let libFile;
+    try {
+      libFile = (await this.list(`'${ids.books}' in parents and name='library.json'`))[0];
+    } catch (e) {
+      if (e instanceof DriveAuthError) throw e;
+      localStorage.removeItem('gdrive-ids'); this.ids = null; ids = await this.resolve(); // 資料夾被搬動：重新找
+      libFile = (await this.list(`'${ids.books}' in parents and name='library.json'`))[0];
+    }
+    if (!libFile) return [];
+    const lib = await this.req('files/' + libFile.id, { alt: 'media' }, 'json');
+    const folders = await this.list(`'${ids.books}' in parents and ${this.FOLDER}`);
+    const byName = Object.fromEntries(folders.map((f) => [f.name, f.id]));
+    return lib.filter((b) => byName[b.id]).map((b) => ({ ...b, source: 'drive', folderId: byName[b.id] }));
+  },
+  async bookFiles(b) {
+    if (this.files.has(b.id)) return this.files.get(b.id);
+    const mp3Dir = (await this.list(`'${b.folderId}' in parents and name='mp3' and ${this.FOLDER}`))[0];
+    if (!mp3Dir) throw new Error('找不到這本書的 mp3 資料夾');
+    const fs = await this.list(`'${mp3Dir.id}' in parents`, 'files(id,name)');
+    const m = new Map(fs.map((f) => [f.name, f.id]));
+    this.files.set(b.id, m);
+    return m;
+  },
+  async fileId(b, relPath) {
+    const name = relPath.split('/').pop();
+    const id = (await this.bookFiles(b)).get(name);
+    if (!id) throw new Error('雲端硬碟裡找不到 ' + name + '（可能還在同步）');
+    return id;
+  },
+  async mp3(b, i) {
+    const key = `${b.id}/${i}`;
+    if (!this.blobs.has(key)) {
+      const p = this.fileId(b, b.chapters[i].mp3).then((id) => this.req('files/' + id, { alt: 'media' }, 'blob'))
+        .then((bl) => (bl.type ? bl : new Blob([bl], { type: 'audio/mpeg' })));
+      p.catch(() => this.blobs.delete(key));
+      this.blobs.set(key, p);
+    }
+    return this.blobs.get(key);
+  },
+  prefetch(b, i) {
+    // 只保留目前章與下一章在記憶體，其餘釋放
+    for (const k of [...this.blobs.keys()]) if (!k.startsWith(b.id + '/') || ![i, i + 1].includes(+k.split('/').pop())) this.blobs.delete(k);
+    if (i + 1 < b.chapters.length) this.mp3(b, i + 1).catch(() => {});
+  },
+  async vtt(b, i) {
+    const c = b.chapters[i];
+    if (!c.vtt) return '';
+    return this.req('files/' + (await this.fileId(b, c.vtt)), { alt: 'media' }, 'text');
+  },
+};
+
+function renderDriveBar() {
+  const bar = $('driveBar');
+  bar.hidden = !drive.enabled;
+  if (!drive.enabled) return;
+  const btn = $('btnDrive'), st = $('driveStatus');
+  if (drive.token()) {
+    st.textContent = '已連線 Google 雲端硬碟';
+    btn.textContent = '中斷連線';
+    btn.onclick = () => { if (confirm('中斷與 Google 雲端硬碟的連線？已下載到這台裝置的書不受影響。')) { drive.logout(); loadLibrary(); } };
+  } else if (drive.connected()) {
+    st.textContent = '雲端硬碟連線已過期（每小時需更新一次）';
+    btn.textContent = '重新連線';
+    btn.onclick = () => drive.login();
+  } else {
+    st.textContent = '從 Google 雲端硬碟直接串流，不佔手機空間';
+    btn.textContent = '連線雲端硬碟';
+    btn.onclick = () => drive.login();
+  }
+}
+
+// 雲端硬碟權杖過期時：暫停並詢問是否重新連線（會短暫離開頁面，進度已保存）
+function onDriveExpired() {
+  audio.pause();
+  saveProgress();
+  if (confirm('Google 雲端硬碟的連線已過期（每小時需更新一次）。\n要現在重新連線嗎？進度已保存，回來後可接著聽。')) {
+    if (state.book) store.set('gdrive-resume', state.book.id);
+    drive.login();
+  }
+}
+
 /* ---------------- 字幕 ---------------- */
 function parseVtt(text) {
   const cues = [];
@@ -166,10 +327,18 @@ async function loadLibrary() {
       if (r.ok) server = await r.json();
     } catch { /* 離線或沒有伺服器 */ }
   }
+  let cloud = [];
+  renderDriveBar();
+  if (drive.enabled && drive.token()) {
+    try { cloud = await drive.library(); }
+    catch (e) { if (!(e instanceof DriveAuthError)) toast(e.message, 4000); }
+    renderDriveBar();
+  }
   let local = [];
   try { local = await idb.allBooks(); } catch { /* 無 IndexedDB */ }
   const map = new Map();
   for (const b of server) map.set(b.id, { ...b, source: 'server' });
+  for (const b of cloud) if (!map.has(b.id)) map.set(b.id, b);
   for (const b of local) {
     const s = map.get(b.id);
     // 伺服器上的章節可能更多（還在合成）；離線版只要章節齊全就優先用離線
@@ -199,7 +368,7 @@ function renderLibrary() {
     btn.className = 'book';
     const pct = Math.round(bookProgress(b) * 100);
     const done = b.total && b.chapters.length < b.total ? `（已完成 ${b.chapters.length}/${b.total} 章）` : '';
-    const badge = b.source === 'local' || b.offline ? '離線可聽' : '串流';
+    const badge = b.source === 'local' || b.offline ? '離線可聽' : b.source === 'drive' ? '雲端硬碟' : '電腦串流';
     btn.innerHTML = `
       <div class="cover"></div>
       <div><h2></h2><div class="meta"></div><div class="bar"><i style="width:${pct}%"></i></div></div>
@@ -253,7 +422,12 @@ async function chapterSources(b, i) {
       return { src: URL.createObjectURL(blob), vtt: typeof vtt === 'string' ? vtt : vtt ? await vtt.text() : '', blob: true };
     }
   }
-  const srv = b.source === 'server' ? b : b.server;
+  const srv = b.source === 'local' ? b.server : b;
+  if (srv && srv.source === 'drive') {
+    const [blob, vtt] = await Promise.all([drive.mp3(srv, i), drive.vtt(srv, i).catch((e) => { if (e instanceof DriveAuthError) throw e; return ''; })]);
+    drive.prefetch(srv, i);
+    return { src: URL.createObjectURL(blob), vtt, blob: true };
+  }
   const sc = srv ? srv.chapters[i] : c;
   let vtt = '';
   if (sc.vtt) {
@@ -267,10 +441,16 @@ async function loadChapter(i, startAt = 0, autoplay = true) {
   if (!b || i < 0 || i >= b.chapters.length) return;
   state.ch = i;
   setHeader();
-  $('transcript').innerHTML = '<p class="loading">載入中……</p>';
+  $('transcript').innerHTML = `<p class="loading">${b.source === 'drive' && !b.offline ? '從雲端硬碟下載本章……' : '載入中……'}</p>`;
   let srcs;
   try { srcs = await chapterSources(b, i); }
-  catch (e) { toast('讀取章節失敗：' + e.message); return; }
+  catch (e) {
+    if (e instanceof DriveAuthError) { $('transcript').innerHTML = '<p class="loading">雲端硬碟連線已過期</p>'; onDriveExpired(); return; }
+    $('transcript').innerHTML = '<p class="loading"></p>';
+    $('transcript').firstChild.textContent = '讀取章節失敗：' + e.message;
+    toast('讀取章節失敗：' + e.message, 4000); return;
+  }
+  if (state.book !== b || state.ch !== i) return; // 下載期間使用者已切換章節
   if (state.objectUrl) URL.revokeObjectURL(state.objectUrl);
   state.objectUrl = srcs.blob ? srcs.src : null;
   state.cues = parseVtt(srcs.vtt || '');
@@ -388,7 +568,7 @@ function renderOfflineBox() {
     btn.textContent = '移除離線檔';
     btn.onclick = () => removeOffline(b);
   } else {
-    info.textContent = '目前是從電腦串流';
+    info.textContent = b.source === 'drive' ? '目前從雲端硬碟串流（需要網路）' : '目前是從電腦串流';
     btn.textContent = '下載到這台裝置';
     btn.onclick = () => downloadOffline(b, btn);
   }
@@ -402,13 +582,14 @@ async function downloadOffline(b, btn) {
     for (let i = 0; i < b.chapters.length; i++) {
       const c = b.chapters[i];
       btn.textContent = `下載中 ${i + 1}/${b.chapters.length}`;
-      const mp3 = await (await fetch(BOOKS_BASE + encPath(c.mp3))).blob();
+      const fromDrive = b.source === 'drive';
+      const mp3 = fromDrive ? await drive.mp3(b, i) : await (await fetch(BOOKS_BASE + encPath(c.mp3))).blob();
       const mp3Key = `${b.id}/${i}.mp3`;
       await idb.putFile(mp3Key, mp3);
       let vttKey = null;
       if (c.vtt) {
         vttKey = `${b.id}/${i}.vtt`;
-        await idb.putFile(vttKey, await (await fetch(BOOKS_BASE + encPath(c.vtt))).text());
+        await idb.putFile(vttKey, fromDrive ? await drive.vtt(b, i) : await (await fetch(BOOKS_BASE + encPath(c.vtt))).text());
       }
       chapters.push({ title: c.title, duration: c.duration, mp3Key, vttKey });
     }
@@ -418,6 +599,7 @@ async function downloadOffline(b, btn) {
     b.offline = rec;
     toast('已下載，可離線收聽');
   } catch (e) {
+    if (e instanceof DriveAuthError) { $('dlgChapters').close(); onDriveExpired(); return; }
     toast('下載失敗：' + e.message, 4000);
   }
   renderOfflineBox();
@@ -648,7 +830,18 @@ if (store.get('fontSize', null)) document.documentElement.style.setProperty('--f
 setRateLabel();
 setPlayIcon();
 showView('library');
-loadLibrary();
+(async () => {
+  const r = drive.handleRedirect();
+  if (r && r !== 'ok') toast(r, 4000);
+  await loadLibrary();
+  if (r === 'ok') {
+    toast('已連線 Google 雲端硬碟');
+    const resume = store.get('gdrive-resume', null);
+    localStorage.removeItem('gdrive-resume');
+    const b = resume && state.books.find((x) => x.id === resume);
+    if (b) openBook(b); // 回到過期前正在聽的書（需要再按一次播放）
+  }
+})();
 if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
   navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {});
 }

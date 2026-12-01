@@ -34,6 +34,11 @@
 
 <main>
   <section id="viewLibrary" class="view">
+    <div id="driveBar" class="drive-bar" hidden>
+      <svg viewBox="0 0 24 24" class="drive-icon"><path d="M8 4h8l6 10-4 6H6l-4-6zM8 4l6 10M16 4l-6 10M2 14h20"/></svg>
+      <span id="driveStatus" class="drive-status"></span>
+      <button id="btnDrive" class="pill"></button>
+    </div>
     <div id="libraryList" class="library"></div>
     <div id="libraryEmpty" class="empty" hidden>
       <p class="empty-title">書庫是空的</p>
@@ -112,6 +117,7 @@
 <input id="fileImportZip" type="file" accept=".zip,application/zip" hidden>
 <input id="fileImportFiles" type="file" accept=".mp3,.vtt,audio/mpeg,text/vtt" multiple hidden>
 <audio id="audio" preload="metadata"></audio>
+<script src="config.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

@@ -66,6 +66,13 @@ main { flex: 1; overflow: auto; position: relative; }
 .bar { height: 4px; background: var(--line); border-radius: 2px; margin-top: 8px; overflow: hidden; }
 .bar > i { display: block; height: 100%; background: var(--accent); }
 .badge { font-size: 12px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px; white-space: nowrap; }
+.drive-bar {
+  display: flex; align-items: center; gap: 10px; margin-bottom: 14px;
+  padding: 10px 12px 10px 14px; border: 1px dashed var(--line); border-radius: 12px; font-size: 14px;
+}
+.drive-icon { width: 20px; height: 20px; color: var(--muted); flex-shrink: 0; }
+.drive-status { flex: 1; color: var(--muted); min-width: 0; }
+.drive-bar .pill { white-space: nowrap; }
 .empty { text-align: center; color: var(--muted); padding: 60px 20px; line-height: 1.8; }
 .empty-title { font-size: 18px; color: var(--ink); }
 
