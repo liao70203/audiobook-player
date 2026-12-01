@@ -159,10 +159,13 @@ function scrollToCue(i, behavior = 'smooth') {
 /* ---------------- 書庫 ---------------- */
 async function loadLibrary() {
   let server = [];
-  try {
-    const r = await fetch(LIB_URL, { cache: 'no-store' });
-    if (r.ok) server = await r.json();
-  } catch { /* 離線或沒有伺服器 */ }
+  const hasServer = !location.hostname.endsWith('github.io'); // 雲端版只有匯入的書
+  if (hasServer) {
+    try {
+      const r = await fetch(LIB_URL, { cache: 'no-store' });
+      if (r.ok) server = await r.json();
+    } catch { /* 離線或沒有伺服器 */ }
+  }
   let local = [];
   try { local = await idb.allBooks(); } catch { /* 無 IndexedDB */ }
   const map = new Map();

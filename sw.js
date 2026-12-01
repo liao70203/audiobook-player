@@ -1,5 +1,5 @@
 // 快取 App 本體以便離線開啟；音檔離線由 IndexedDB 處理，這裡不攔截。
-const VERSION = 'tingshu-v2';
+const VERSION = 'tingshu-v3';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
