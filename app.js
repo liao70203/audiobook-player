@@ -1,0 +1,651 @@
+/* 聽書 PWA：書庫、播放、同步字幕、進度記憶、離線下載 / 資料夾匯入 */
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+const audio = $('audio');
+const RATES = [0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+const LIB_URL = '../books/library.json';
+const BOOKS_BASE = '../books/';
+
+const state = {
+  books: [],        // 合併後的書庫
+  book: null,       // 目前的書
+  ch: -1,           // 目前章節 index
+  cues: [],         // 目前章節字幕
+  cueEls: [],
+  active: -1,
+  follow: true,
+  objectUrl: null,
+  sleep: null,      // {type:'time', until} | {type:'chapter'}
+  sleepTimer: null,
+};
+
+/* ---------------- 工具 ---------------- */
+const fmt = (s) => {
+  if (!isFinite(s)) return '0:00';
+  s = Math.max(0, Math.floor(s));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), x = String(s % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${x}` : `${m}:${x}`;
+};
+const fmtLong = (s) => {
+  const h = Math.floor(s / 3600), m = Math.round((s % 3600) / 60);
+  return h ? `${h} 小時 ${m} 分` : `${m} 分鐘`;
+};
+const encPath = (p) => p.split('/').map(encodeURIComponent).join('/');
+let toastTimer;
+function toast(msg, ms = 2400) {
+  const t = $('toast');
+  t.textContent = msg; t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.hidden = true), ms);
+}
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { localStorage.setItem(k, JSON.stringify(v)); },
+};
+
+/* ---------------- IndexedDB（離線書籍） ---------------- */
+const idb = (() => {
+  let dbp;
+  const open = () => dbp || (dbp = new Promise((res, rej) => {
+    const r = indexedDB.open('audiobooks', 1);
+    r.onupgradeneeded = () => {
+      r.result.createObjectStore('books', { keyPath: 'id' });
+      r.result.createObjectStore('files');
+    };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  }));
+  const tx = async (name, mode, fn) => {
+    const db = await open();
+    return new Promise((res, rej) => {
+      const t = db.transaction(name, mode);
+      const out = fn(t.objectStore(name));
+      t.oncomplete = () => res(out && 'result' in out ? out.result : out);
+      t.onerror = () => rej(t.error);
+      t.onabort = () => rej(t.error);
+    });
+  };
+  return {
+    allBooks: () => tx('books', 'readonly', (s) => s.getAll()),
+    putBook: (b) => tx('books', 'readwrite', (s) => s.put(b)),
+    delBook: (id) => tx('books', 'readwrite', (s) => s.delete(id)),
+    getFile: (k) => tx('files', 'readonly', (s) => s.get(k)),
+    putFile: (k, v) => tx('files', 'readwrite', (s) => s.put(v, k)),
+    delFile: (k) => tx('files', 'readwrite', (s) => s.delete(k)),
+  };
+})();
+
+/* ---------------- 字幕 ---------------- */
+function parseVtt(text) {
+  const cues = [];
+  const toSec = (t) => { const [h, m, s] = t.split(':'); return +h * 3600 + +m * 60 + parseFloat(s); };
+  for (const block of text.replace(/\r/g, '').split(/\n\n+/)) {
+    const lines = block.split('\n').filter(Boolean);
+    const ti = lines.findIndex((l) => l.includes('-->'));
+    if (ti < 0) continue;
+    const [a, b] = lines[ti].split('-->').map((x) => x.trim().split(' ')[0]);
+    const id = ti > 0 ? lines[ti - 1] : '';
+    const kind = (id.match(/-(t|p|s)$/) || [])[1] || 's';
+    cues.push({ start: toSec(a), end: toSec(b), text: lines.slice(ti + 1).join(''), kind });
+  }
+  return cues;
+}
+
+function renderTranscript() {
+  const box = $('transcript');
+  box.textContent = '';
+  state.cueEls = [];
+  if (!state.cues.length) {
+    box.innerHTML = '<p class="loading">這一章沒有字幕檔</p>';
+    return;
+  }
+  let p = null;
+  state.cues.forEach((c, i) => {
+    let el;
+    if (c.kind === 't') {
+      el = document.createElement('h2');
+      el.className = 'cue';
+      box.appendChild(el);
+      p = null;
+    } else {
+      if (!p) { p = document.createElement('p'); box.appendChild(p); }
+      el = document.createElement('span');
+      el.className = 'cue';
+      p.appendChild(el);
+      if (c.kind === 'p') p = null;
+    }
+    el.textContent = c.kind === 't' ? c.text.replace(/[。.]$/, '') : c.text;
+    el.dataset.i = i;
+    state.cueEls.push(el);
+  });
+  state.active = -1;
+}
+
+function findCue(t) {
+  const cs = state.cues;
+  let lo = 0, hi = cs.length - 1, ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (cs[mid].start <= t) { ans = mid; lo = mid + 1; } else hi = mid - 1;
+  }
+  return ans;
+}
+
+function updateActive(force = false) {
+  const i = findCue(audio.currentTime);
+  if (i === state.active && !force) return;
+  const prev = state.active;
+  state.active = i;
+  state.cueEls.forEach((el, k) => {
+    if (k === i) el.className = 'cue active';
+    else if (k < i) { if (el.className !== 'cue done') el.className = 'cue done'; }
+    else if (el.className !== 'cue') el.className = 'cue';
+  });
+  if (i >= 0 && state.follow) scrollToCue(i, prev < 0 || force ? 'auto' : 'smooth');
+}
+
+let programmaticScroll = 0;
+function scrollToCue(i, behavior = 'smooth') {
+  const el = state.cueEls[i];
+  if (!el) return;
+  programmaticScroll = Date.now();
+  const main = document.querySelector('main');
+  const r = el.getBoundingClientRect(), mr = main.getBoundingClientRect();
+  const target = main.scrollTop + (r.top - mr.top) - mr.height * 0.35;
+  main.scrollTo({ top: Math.max(0, target), behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : behavior });
+}
+
+/* ---------------- 書庫 ---------------- */
+async function loadLibrary() {
+  let server = [];
+  try {
+    const r = await fetch(LIB_URL, { cache: 'no-store' });
+    if (r.ok) server = await r.json();
+  } catch { /* 離線或沒有伺服器 */ }
+  let local = [];
+  try { local = await idb.allBooks(); } catch { /* 無 IndexedDB */ }
+  const map = new Map();
+  for (const b of server) map.set(b.id, { ...b, source: 'server' });
+  for (const b of local) {
+    const s = map.get(b.id);
+    // 伺服器上的章節可能更多（還在合成）；離線版只要章節齊全就優先用離線
+    if (s && s.chapters.length > b.chapters.length) map.set(b.id, { ...s, offline: b });
+    else map.set(b.id, { ...b, source: 'local', server: s || null });
+  }
+  state.books = [...map.values()];
+  renderLibrary();
+}
+
+function bookDuration(b) { return b.chapters.reduce((a, c) => a + (c.duration || 0), 0); }
+function bookProgress(b) {
+  const p = store.get('progress:' + b.id, null);
+  if (!p) return 0;
+  const total = bookDuration(b);
+  if (!total) return 0;
+  const before = b.chapters.slice(0, p.ch).reduce((a, c) => a + (c.duration || 0), 0);
+  return Math.min(1, (before + p.t) / total);
+}
+
+function renderLibrary() {
+  const list = $('libraryList');
+  list.textContent = '';
+  $('libraryEmpty').hidden = state.books.length > 0;
+  for (const b of state.books) {
+    const btn = document.createElement('button');
+    btn.className = 'book';
+    const pct = Math.round(bookProgress(b) * 100);
+    const done = b.total && b.chapters.length < b.total ? `（已完成 ${b.chapters.length}/${b.total} 章）` : '';
+    const badge = b.source === 'local' || b.offline ? '離線可聽' : '串流';
+    btn.innerHTML = `
+      <div class="cover"></div>
+      <div><h2></h2><div class="meta"></div><div class="bar"><i style="width:${pct}%"></i></div></div>
+      <span class="badge"></span>`;
+    btn.querySelector('.cover').textContent = (b.title.match(/[一-鿿]/) || [b.title[0]])[0];
+    btn.querySelector('h2').textContent = b.title;
+    btn.querySelector('.meta').textContent = `${b.chapters.length} 章 · ${fmtLong(bookDuration(b))}${pct ? ` · 已聽 ${pct}%` : ''}${done}`;
+    btn.querySelector('.badge').textContent = badge;
+    btn.onclick = () => openBook(b);
+    list.appendChild(btn);
+  }
+}
+
+/* ---------------- 開書 / 章節 ---------------- */
+function showView(name) {
+  const lib = name === 'library';
+  $('viewLibrary').hidden = !lib;
+  $('viewReader').hidden = lib;
+  $('btnBack').hidden = lib;
+  $('btnChapters').hidden = lib;
+  $('btnImport').hidden = !lib;
+  $('playerBar').hidden = lib && !state.book;
+  if (lib) { $('pageTitle').textContent = '聽書'; $('pageSub').textContent = state.book ? `正在聽：${state.book.title}` : ''; }
+}
+
+async function openBook(b) {
+  if (state.book && state.book.id === b.id) { showView('reader'); setHeader(); updateActive(true); return; }
+  saveProgress();
+  state.book = b;
+  const p = store.get('progress:' + b.id, { ch: 0, t: 0 });
+  showView('reader');
+  await loadChapter(Math.min(p.ch, b.chapters.length - 1), p.t, false);
+}
+
+function setHeader() {
+  const b = state.book, c = b.chapters[state.ch];
+  $('pageTitle').textContent = b.title;
+  $('pageSub').textContent = c ? `第 ${state.ch + 1}/${b.chapters.length} 章 · ${c.title}` : '';
+  $('chapterLabel').textContent = c ? c.title : '';
+}
+
+// 回傳 {audioSrc, vttText}；優先用離線檔
+async function chapterSources(b, i) {
+  const c = b.chapters[i];
+  const off = b.source === 'local' ? b : b.offline;
+  const oc = off && off.chapters[i];
+  if (oc) {
+    const blob = await idb.getFile(oc.mp3Key);
+    if (blob) {
+      const vtt = oc.vttKey ? await idb.getFile(oc.vttKey) : null;
+      return { src: URL.createObjectURL(blob), vtt: typeof vtt === 'string' ? vtt : vtt ? await vtt.text() : '', blob: true };
+    }
+  }
+  const srv = b.source === 'server' ? b : b.server;
+  const sc = srv ? srv.chapters[i] : c;
+  let vtt = '';
+  if (sc.vtt) {
+    try { vtt = await (await fetch(BOOKS_BASE + encPath(sc.vtt))).text(); } catch { /* 無字幕 */ }
+  }
+  return { src: BOOKS_BASE + encPath(sc.mp3), vtt };
+}
+
+async function loadChapter(i, startAt = 0, autoplay = true) {
+  const b = state.book;
+  if (!b || i < 0 || i >= b.chapters.length) return;
+  state.ch = i;
+  setHeader();
+  $('transcript').innerHTML = '<p class="loading">載入中……</p>';
+  let srcs;
+  try { srcs = await chapterSources(b, i); }
+  catch (e) { toast('讀取章節失敗：' + e.message); return; }
+  if (state.objectUrl) URL.revokeObjectURL(state.objectUrl);
+  state.objectUrl = srcs.blob ? srcs.src : null;
+  state.cues = parseVtt(srcs.vtt || '');
+  renderTranscript();
+  audio.src = srcs.src;
+  audio.playbackRate = store.get('rate', 1);
+  audio.addEventListener('loadedmetadata', function once() {
+    audio.removeEventListener('loadedmetadata', once);
+    if (startAt > 0 && startAt < audio.duration - 1) audio.currentTime = startAt;
+    updateActive(true);
+    updateTime();
+  });
+  state.follow = true;
+  $('btnFollow').hidden = true;
+  $('playerBar').hidden = false;
+  setMediaSession();
+  if (autoplay) audio.play().catch(() => {});
+  saveProgress();
+}
+
+function saveProgress() {
+  if (!state.book || state.ch < 0) return;
+  store.set('progress:' + state.book.id, { ch: state.ch, t: audio.currentTime || 0, at: Date.now() });
+}
+
+/* ---------------- 播放控制 ---------------- */
+function togglePlay() { if (!audio.src) return; audio.paused ? audio.play() : audio.pause(); }
+function skip(sec) { if (audio.src) audio.currentTime = Math.max(0, Math.min((audio.duration || 0) - 0.2, audio.currentTime + sec)); }
+function setPlayIcon() {
+  $('playIcon').setAttribute('d', audio.paused ? 'M8 5v14l11-7z' : 'M7 5h4v14H7zM13 5h4v14h-4z');
+  $('btnPlay').setAttribute('aria-label', audio.paused ? '播放' : '暫停');
+  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = audio.paused ? 'paused' : 'playing';
+}
+let seeking = false;
+function updateTime() {
+  $('tCur').textContent = fmt(audio.currentTime);
+  $('tDur').textContent = fmt(audio.duration);
+  if (!seeking && audio.duration) $('seek').value = Math.round((audio.currentTime / audio.duration) * 1000);
+}
+function setRateLabel() {
+  const r = store.get('rate', 1);
+  $('btnRate').textContent = r.toFixed(r % 1 && (r * 10) % 1 ? 2 : 1) + '×';
+}
+
+function setMediaSession() {
+  if (!('mediaSession' in navigator) || !state.book) return;
+  const c = state.book.chapters[state.ch];
+  navigator.mediaSession.metadata = new MediaMetadata({
+    title: c.title, artist: state.book.title, album: state.book.title,
+    artwork: [{ src: 'icons/icon-512.png', sizes: '512x512', type: 'image/png' }],
+  });
+  const h = {
+    play: () => audio.play(), pause: () => audio.pause(),
+    seekbackward: () => skip(-15), seekforward: () => skip(30),
+    previoustrack: () => loadChapter(state.ch - 1), nexttrack: () => loadChapter(state.ch + 1),
+    seekto: (d) => { audio.currentTime = d.seekTime; },
+  };
+  for (const [k, fn] of Object.entries(h)) { try { navigator.mediaSession.setActionHandler(k, fn); } catch { /* 不支援 */ } }
+}
+
+/* ---------------- 睡眠計時 ---------------- */
+function setSleep(v) {
+  clearInterval(state.sleepTimer);
+  state.sleep = null;
+  if (v === 'chapter') state.sleep = { type: 'chapter' };
+  else if (+v > 0) state.sleep = { type: 'time', until: Date.now() + v * 60000 };
+  const btn = $('btnSleep');
+  btn.classList.toggle('on', !!state.sleep);
+  const tick = () => {
+    if (!state.sleep) { btn.textContent = '定時'; return; }
+    if (state.sleep.type === 'chapter') { btn.textContent = '本章'; return; }
+    const left = state.sleep.until - Date.now();
+    if (left <= 0) { audio.pause(); setSleep(0); toast('睡眠計時結束，已暫停'); return; }
+    btn.textContent = Math.ceil(left / 60000) + '分';
+  };
+  tick();
+  if (state.sleep && state.sleep.type === 'time') state.sleepTimer = setInterval(tick, 5000);
+  if (state.sleep) toast(v === 'chapter' ? '本章結束後暫停' : `${v} 分鐘後暫停`);
+}
+
+/* ---------------- 章節清單 / 離線 ---------------- */
+function openChapters() {
+  const b = state.book, ol = $('chapterList');
+  ol.textContent = '';
+  b.chapters.forEach((c, i) => {
+    const li = document.createElement('li');
+    const btn = document.createElement('button');
+    btn.innerHTML = '<span></span><span class="dur"></span>';
+    btn.firstChild.textContent = c.title;
+    btn.lastChild.textContent = c.duration ? fmt(c.duration) : '';
+    if (i === state.ch) btn.firstChild.className = 'cur';
+    btn.onclick = () => { $('dlgChapters').close(); loadChapter(i); };
+    li.appendChild(btn); ol.appendChild(li);
+  });
+  if (b.total && b.chapters.length < b.total) {
+    const li = document.createElement('li');
+    li.className = 'pending';
+    li.textContent = `還有 ${b.total - b.chapters.length} 章正在合成，完成後重新整理就會出現。`;
+    ol.appendChild(li);
+  }
+  renderOfflineBox();
+  $('dlgChapters').showModal();
+  const cur = ol.querySelector('.cur');
+  if (cur) cur.scrollIntoView({ block: 'center' });
+}
+
+function renderOfflineBox() {
+  const b = state.book, box = $('offlineBox');
+  box.textContent = '';
+  const info = document.createElement('span');
+  const btn = document.createElement('button');
+  const off = b.source === 'local' ? b : b.offline;
+  if (off) {
+    info.textContent = `已存在這台裝置（${off.chapters.length} 章），可離線收聽`;
+    btn.textContent = '移除離線檔';
+    btn.onclick = () => removeOffline(b);
+  } else {
+    info.textContent = '目前是從電腦串流';
+    btn.textContent = '下載到這台裝置';
+    btn.onclick = () => downloadOffline(b, btn);
+  }
+  box.append(info, btn);
+}
+
+async function downloadOffline(b, btn) {
+  btn.disabled = true;
+  try {
+    const chapters = [];
+    for (let i = 0; i < b.chapters.length; i++) {
+      const c = b.chapters[i];
+      btn.textContent = `下載中 ${i + 1}/${b.chapters.length}`;
+      const mp3 = await (await fetch(BOOKS_BASE + encPath(c.mp3))).blob();
+      const mp3Key = `${b.id}/${i}.mp3`;
+      await idb.putFile(mp3Key, mp3);
+      let vttKey = null;
+      if (c.vtt) {
+        vttKey = `${b.id}/${i}.vtt`;
+        await idb.putFile(vttKey, await (await fetch(BOOKS_BASE + encPath(c.vtt))).text());
+      }
+      chapters.push({ title: c.title, duration: c.duration, mp3Key, vttKey });
+    }
+    const rec = { id: b.id, title: b.title, total: b.total, chapters, savedAt: Date.now() };
+    await idb.putBook(rec);
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+    b.offline = rec;
+    toast('已下載，可離線收聽');
+  } catch (e) {
+    toast('下載失敗：' + e.message, 4000);
+  }
+  renderOfflineBox();
+}
+
+async function removeOffline(b) {
+  const off = b.source === 'local' ? b : b.offline;
+  if (!confirm(`從這台裝置移除「${b.title}」的離線檔？${b.source === 'local' && !b.server ? '\n（這本書沒有伺服器版本，移除後需重新匯入）' : ''}`)) return;
+  for (const c of off.chapters) { await idb.delFile(c.mp3Key); if (c.vttKey) await idb.delFile(c.vttKey); }
+  await idb.delBook(b.id);
+  $('dlgChapters').close();
+  toast('已移除離線檔');
+  if (b.source === 'local' && !b.server) { audio.pause(); audio.removeAttribute('src'); state.book = null; showView('library'); }
+  await loadLibrary();
+  if (state.book) state.book = state.books.find((x) => x.id === state.book.id) || state.book;
+}
+
+/* ---------------- 匯入（zip / 多檔 / 資料夾） ---------------- */
+// entries: [{ path: '書名/mp3/01_x.mp3', name: '01_x.mp3', blob }]
+async function importEntries(entries, fallbackName) {
+  const meta = entries.find((e) => e.name === 'book.json');
+  let bookMeta = null;
+  if (meta) { try { bookMeta = JSON.parse(await meta.blob.text()); } catch { /* 忽略 */ } }
+  const groups = new Map();
+  for (const e of entries) {
+    const parts = e.path.split('/').filter(Boolean);
+    parts.pop();
+    if (parts[parts.length - 1] === 'mp3') parts.pop();
+    const bookName = (bookMeta && bookMeta.title) || parts[parts.length - 1] || fallbackName || '匯入的書';
+    if (!groups.has(bookName)) groups.set(bookName, []);
+    groups.get(bookName).push(e);
+  }
+  let n = 0;
+  for (const [name, es] of groups) {
+    const mp3s = es.filter((e) => /\.mp3$/i.test(e.name) && !/_試聽\.mp3$/.test(e.name))
+      .sort((a, b) => a.name.localeCompare(b.name, 'zh-Hant', { numeric: true }));
+    if (!mp3s.length) continue;
+    const vtts = new Map(es.filter((e) => /\.vtt$/i.test(e.name)).map((e) => [e.name.replace(/\.vtt$/i, ''), e]));
+    const titles = bookMeta && bookMeta.chapters ? Object.fromEntries(bookMeta.chapters.map((c) => [c.file, c.title])) : {};
+    // 同一本書重複匯入：先清掉舊檔
+    const old = (await idb.allBooks()).find((b) => b.id === name);
+    if (old) for (const c of old.chapters) { await idb.delFile(c.mp3Key); if (c.vttKey) await idb.delFile(c.vttKey); }
+    const chapters = [];
+    for (let i = 0; i < mp3s.length; i++) {
+      const m = mp3s[i], stem = m.name.replace(/\.mp3$/i, '');
+      toast(`匯入「${name}」${i + 1}/${mp3s.length}`, 60000);
+      const blob = m.blob.type ? m.blob : new Blob([m.blob], { type: 'audio/mpeg' });
+      const mp3Key = `${name}/${i}.mp3`;
+      await idb.putFile(mp3Key, blob);
+      let vttKey = null, duration = null;
+      const v = vtts.get(stem);
+      if (v) {
+        const text = await v.blob.text();
+        vttKey = `${name}/${i}.vtt`;
+        await idb.putFile(vttKey, text);
+        const cs = parseVtt(text);
+        duration = cs.length ? cs[cs.length - 1].end : null;
+      }
+      chapters.push({ title: titles[stem] || stem.replace(/^\d+_/, ''), duration, mp3Key, vttKey });
+    }
+    await idb.putBook({ id: name, title: name, total: (bookMeta && bookMeta.total) || chapters.length, chapters, savedAt: Date.now() });
+    n++;
+  }
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+  toast(n ? `已匯入 ${n} 本書，可離線收聽` : '沒有找到 mp3 檔', 3500);
+  await loadLibrary();
+}
+
+// 極簡 zip 讀取：只讀中央目錄，逐檔用 File.slice 取出，不會把整個 zip 讀進記憶體
+async function readZip(file) {
+  const u8 = async (start, len) => new Uint8Array(await file.slice(start, start + len).arrayBuffer());
+  const tailLen = Math.min(file.size, 65557);
+  const tail = await u8(file.size - tailLen, tailLen);
+  const dv = new DataView(tail.buffer);
+  let eocd = -1;
+  for (let i = tail.length - 22; i >= 0; i--) if (dv.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+  if (eocd < 0) throw new Error('不是有效的 zip 檔');
+  let count = dv.getUint16(eocd + 10, true), cdSize = dv.getUint32(eocd + 12, true), cdOff = dv.getUint32(eocd + 16, true);
+  if (cdOff === 0xffffffff || count === 0xffff) { // ZIP64
+    const loc = eocd - 20;
+    if (dv.getUint32(loc, true) !== 0x07064b50) throw new Error('不支援的 zip 格式');
+    const z64Off = Number(dv.getBigUint64(loc + 8, true));
+    const z = new DataView((await u8(z64Off, 56)).buffer);
+    count = Number(z.getBigUint64(32, true)); cdSize = Number(z.getBigUint64(40, true)); cdOff = Number(z.getBigUint64(48, true));
+  }
+  const cd = await u8(cdOff, cdSize), cdv = new DataView(cd.buffer);
+  const utf8 = new TextDecoder('utf-8'), big5 = (() => { try { return new TextDecoder('big5'); } catch { return utf8; } })();
+  const out = [];
+  let p = 0;
+  for (let k = 0; k < count; k++) {
+    if (cdv.getUint32(p, true) !== 0x02014b50) break;
+    const flags = cdv.getUint16(p + 8, true), method = cdv.getUint16(p + 10, true);
+    let csize = cdv.getUint32(p + 20, true), usize = cdv.getUint32(p + 24, true);
+    const nlen = cdv.getUint16(p + 28, true), xlen = cdv.getUint16(p + 30, true), clen = cdv.getUint16(p + 32, true);
+    let lho = cdv.getUint32(p + 42, true);
+    const nameBytes = cd.subarray(p + 46, p + 46 + nlen);
+    let path;
+    if (flags & 0x800) path = utf8.decode(nameBytes);
+    else { try { path = new TextDecoder('utf-8', { fatal: true }).decode(nameBytes); } catch { path = big5.decode(nameBytes); } }
+    // ZIP64 額外欄位
+    let x = p + 46 + nlen; const xend = x + xlen;
+    while (x + 4 <= xend) {
+      const id = cdv.getUint16(x, true), sz = cdv.getUint16(x + 2, true);
+      if (id === 0x0001) {
+        let q = x + 4;
+        if (usize === 0xffffffff) { usize = Number(cdv.getBigUint64(q, true)); q += 8; }
+        if (csize === 0xffffffff) { csize = Number(cdv.getBigUint64(q, true)); q += 8; }
+        if (lho === 0xffffffff) { lho = Number(cdv.getBigUint64(q, true)); }
+      }
+      x += 4 + sz;
+    }
+    p = xend + clen;
+    if (path.endsWith('/')) continue;
+    out.push({ path, method, csize, lho });
+  }
+  const entries = [];
+  for (const e of out) {
+    const name = e.path.split('/').pop();
+    if (!/\.(mp3|vtt|json)$/i.test(name)) continue;
+    const lh = new DataView((await u8(e.lho, 30)).buffer);
+    const dataStart = e.lho + 30 + lh.getUint16(26, true) + lh.getUint16(28, true);
+    let blob = file.slice(dataStart, dataStart + e.csize);
+    if (e.method === 8) {
+      if (!('DecompressionStream' in window)) throw new Error('這個瀏覽器無法解壓縮，請改用「選擇多個檔案」');
+      blob = await new Response(blob.stream().pipeThrough(new DecompressionStream('deflate-raw'))).blob();
+    } else if (e.method !== 0) continue;
+    const type = /\.mp3$/i.test(name) ? 'audio/mpeg' : 'text/plain';
+    entries.push({ path: e.path, name, blob: new Blob([blob], { type }) });
+  }
+  return entries;
+}
+
+async function handleImport(kind, files) {
+  if (!files.length) return;
+  try {
+    if (kind === 'zip') {
+      for (const f of files) {
+        toast(`讀取 ${f.name}……`, 60000);
+        const entries = await readZip(f);
+        await importEntries(entries, f.name.replace(/(_手機匯入)?\.zip$/i, ''));
+      }
+    } else if (kind === 'files') {
+      const name = prompt('這本書的名稱？', '匯入的書');
+      if (!name) return;
+      await importEntries(files.map((f) => ({ path: `${name}/${f.name}`, name: f.name, blob: f })), name);
+    } else {
+      await importEntries(files.map((f) => ({ path: f.webkitRelativePath || f.name, name: f.name, blob: f })));
+    }
+  } catch (e) {
+    toast('匯入失敗：' + e.message, 5000);
+  }
+}
+
+/* ---------------- 事件 ---------------- */
+audio.addEventListener('timeupdate', () => { updateTime(); updateActive(); });
+audio.addEventListener('play', setPlayIcon);
+audio.addEventListener('pause', () => { setPlayIcon(); saveProgress(); });
+audio.addEventListener('seeked', () => { updateActive(true); saveProgress(); });
+audio.addEventListener('ended', () => {
+  if (state.sleep && state.sleep.type === 'chapter') { setSleep(0); toast('本章結束，已暫停'); saveProgress(); return; }
+  if (state.ch < state.book.chapters.length - 1) loadChapter(state.ch + 1, 0, true);
+  else toast('全書聽完了');
+});
+audio.addEventListener('error', () => { if (audio.src) toast('音檔無法播放，請確認伺服器仍在執行'); });
+setInterval(() => { if (!audio.paused) saveProgress(); }, 5000);
+window.addEventListener('pagehide', saveProgress);
+document.addEventListener('visibilitychange', () => { if (document.hidden) saveProgress(); });
+
+$('btnPlay').onclick = togglePlay;
+$('btnBack15').onclick = () => skip(-15);
+$('btnFwd30').onclick = () => skip(30);
+$('btnPrev').onclick = () => (audio.currentTime > 5 ? (audio.currentTime = 0) : loadChapter(state.ch - 1));
+$('btnNext').onclick = () => loadChapter(state.ch + 1);
+$('btnRate').onclick = () => {
+  const r = store.get('rate', 1);
+  const next = RATES[(RATES.indexOf(r) + 1) % RATES.length] || 1;
+  store.set('rate', next); audio.playbackRate = next; setRateLabel();
+};
+$('btnSleep').onclick = () => $('dlgSleep').showModal();
+document.querySelectorAll('[data-sleep]').forEach((b) => (b.onclick = () => { $('dlgSleep').close(); setSleep(b.dataset.sleep); }));
+document.querySelectorAll('[data-close]').forEach((b) => (b.onclick = () => b.closest('dialog').close()));
+document.querySelectorAll('dialog').forEach((d) => d.addEventListener('click', (e) => { if (e.target === d) d.close(); }));
+$('btnBack').onclick = () => { saveProgress(); showView('library'); renderLibrary(); };
+$('btnChapters').onclick = openChapters;
+$('btnImport').onclick = () => $('dlgImport').showModal();
+const importInputs = { zip: 'fileImportZip', files: 'fileImportFiles', dir: 'fileImport' };
+document.querySelectorAll('[data-import]').forEach((b) => (b.onclick = () => { $('dlgImport').close(); $(importInputs[b.dataset.import]).click(); }));
+for (const [kind, id] of Object.entries(importInputs)) {
+  $(id).onchange = (e) => { const fs = [...e.target.files]; e.target.value = ''; handleImport(kind, fs); };
+}
+
+const seekEl = $('seek');
+seekEl.addEventListener('input', () => { seeking = true; $('tCur').textContent = fmt((seekEl.value / 1000) * (audio.duration || 0)); });
+seekEl.addEventListener('change', () => { if (audio.duration) audio.currentTime = (seekEl.value / 1000) * audio.duration; seeking = false; });
+
+$('transcript').addEventListener('click', (e) => {
+  const el = e.target.closest('.cue');
+  if (!el) return;
+  audio.currentTime = state.cues[+el.dataset.i].start + 0.01;
+  state.follow = true; $('btnFollow').hidden = true;
+  if (audio.paused) audio.play();
+});
+document.querySelector('main').addEventListener('scroll', () => {
+  if (Date.now() - programmaticScroll < 900 || $('viewReader').hidden) return;
+  state.follow = false;
+  $('btnFollow').hidden = state.active < 0;
+}, { passive: true });
+$('btnFollow').onclick = () => { state.follow = true; $('btnFollow').hidden = true; scrollToCue(state.active); };
+
+function setFont(delta) {
+  const fs = Math.min(32, Math.max(15, store.get('fontSize', 21) + delta));
+  store.set('fontSize', fs);
+  document.documentElement.style.setProperty('--fs', fs + 'px');
+  if (state.active >= 0) scrollToCue(state.active, 'auto');
+}
+$('btnFontDown').onclick = () => setFont(-1);
+$('btnFontUp').onclick = () => setFont(1);
+
+document.addEventListener('keydown', (e) => {
+  if (e.target.matches('input, textarea') || document.querySelector('dialog[open]') || !state.book) return;
+  if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
+  else if (e.code === 'ArrowLeft') skip(-15);
+  else if (e.code === 'ArrowRight') skip(30);
+});
+
+/* ---------------- 啟動 ---------------- */
+if (store.get('fontSize', null)) document.documentElement.style.setProperty('--fs', store.get('fontSize') + 'px');
+setRateLabel();
+setPlayIcon();
+showView('library');
+loadLibrary();
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}

@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#2b2622" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6f1e8" media="(prefers-color-scheme: light)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="聽書">
+<title>聽書</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="apple-touch-icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <button id="btnBack" class="icon-btn" hidden aria-label="回書庫">
+    <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
+  </button>
+  <div class="topbar-title">
+    <h1 id="pageTitle">聽書</h1>
+    <p id="pageSub" class="sub"></p>
+  </div>
+  <div class="topbar-actions">
+    <button id="btnChapters" class="icon-btn" hidden aria-label="章節">
+      <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+    </button>
+    <button id="btnImport" class="icon-btn" aria-label="匯入資料夾" title="匯入資料夾（離線使用）">
+      <svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>
+    </button>
+  </div>
+</header>
+
+<main>
+  <section id="viewLibrary" class="view">
+    <div id="libraryList" class="library"></div>
+    <div id="libraryEmpty" class="empty" hidden>
+      <p class="empty-title">書庫是空的</p>
+      <p>按右上角的匯入鈕，選擇雲端硬碟裡的「書名_手機匯入.zip」。<br>在電腦上也可以執行 <code>serve.ps1</code> 直接串流整個書庫。</p>
+    </div>
+  </section>
+
+  <section id="viewReader" class="view" hidden>
+    <article id="transcript" class="transcript" aria-live="off"></article>
+    <button id="btnFollow" class="follow" hidden>回到目前朗讀位置</button>
+  </section>
+</main>
+
+<footer id="playerBar" class="player" hidden>
+  <div class="seek">
+    <span id="tCur" class="time">0:00</span>
+    <input id="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="播放進度">
+    <span id="tDur" class="time">0:00</span>
+  </div>
+  <div class="controls">
+    <button id="btnRate" class="pill" aria-label="播放速度">1.0×</button>
+    <button id="btnPrev" class="icon-btn" aria-label="上一章"><svg viewBox="0 0 24 24"><path d="M6 5v14M18 5l-9 7 9 7z"/></svg></button>
+    <button id="btnBack15" class="icon-btn" aria-label="倒退 15 秒"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 3-6.2M4 4v5h5"/><text x="12" y="15.5" text-anchor="middle">15</text></svg></button>
+    <button id="btnPlay" class="play" aria-label="播放"><svg viewBox="0 0 24 24"><path id="playIcon" d="M8 5v14l11-7z"/></svg></button>
+    <button id="btnFwd30" class="icon-btn" aria-label="快轉 30 秒"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-3-6.2M20 4v5h-5"/><text x="12" y="15.5" text-anchor="middle">30</text></svg></button>
+    <button id="btnNext" class="icon-btn" aria-label="下一章"><svg viewBox="0 0 24 24"><path d="M18 5v14M6 5l9 7-9 7z"/></svg></button>
+    <button id="btnSleep" class="pill" aria-label="睡眠計時">定時</button>
+  </div>
+  <div class="minor">
+    <span id="chapterLabel" class="chapter-label"></span>
+    <span class="font-ctrl">
+      <button id="btnFontDown" class="pill small" aria-label="字變小">A−</button>
+      <button id="btnFontUp" class="pill small" aria-label="字變大">A＋</button>
+    </span>
+  </div>
+</footer>
+
+<dialog id="dlgChapters" class="sheet">
+  <div class="sheet-head">
+    <h2>章節</h2>
+    <button class="icon-btn" data-close aria-label="關閉"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </div>
+  <ol id="chapterList" class="chapter-list"></ol>
+  <div id="offlineBox" class="offline-box"></div>
+</dialog>
+
+<dialog id="dlgSleep" class="sheet small-sheet">
+  <div class="sheet-head">
+    <h2>睡眠計時</h2>
+    <button class="icon-btn" data-close aria-label="關閉"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </div>
+  <div class="sleep-options">
+    <button data-sleep="0">關閉</button>
+    <button data-sleep="15">15 分鐘</button>
+    <button data-sleep="30">30 分鐘</button>
+    <button data-sleep="60">60 分鐘</button>
+    <button data-sleep="chapter">本章結束</button>
+  </div>
+</dialog>
+
+<dialog id="dlgImport" class="sheet small-sheet">
+  <div class="sheet-head">
+    <h2>匯入有聲書</h2>
+    <button class="icon-btn" data-close aria-label="關閉"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </div>
+  <div class="sleep-options import-options">
+    <button data-import="zip"><b>選擇 zip 檔</b><small>建議手機使用。選雲端硬碟裡的「書名_手機匯入.zip」</small></button>
+    <button data-import="files"><b>選擇多個檔案</b><small>一次選取同一本書的所有 mp3 與 vtt</small></button>
+    <button data-import="dir"><b>選擇資料夾</b><small>電腦版瀏覽器使用，選書的 mp3 資料夾</small></button>
+  </div>
+  <p class="import-note">匯入的書存在這台裝置的瀏覽器裡，之後不需要網路也能聽。</p>
+</dialog>
+
+<div id="toast" class="toast" hidden></div>
+<input id="fileImport" type="file" webkitdirectory directory multiple hidden>
+<input id="fileImportZip" type="file" accept=".zip,application/zip" hidden>
+<input id="fileImportFiles" type="file" accept=".mp3,.vtt,audio/mpeg,text/vtt" multiple hidden>
+<audio id="audio" preload="metadata"></audio>
+<script src="app.js"></script>
+</body>
+</html>
