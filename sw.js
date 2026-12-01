@@ -1,5 +1,5 @@
 // 快取 App 本體以便離線開啟；音檔離線由 IndexedDB 處理，這裡不攔截。
-const VERSION = 'tingshu-v3';
+const VERSION = 'tingshu-v4';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
@@ -13,8 +13,9 @@ self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
   if (!url.pathname.includes('/player/')) return; // books/ 的音檔與 library.json 直接走網路
   // App 本體：先用網路（拿到最新版），失敗再用快取
+  // cache: 'no-cache' → 每次向伺服器確認（避開 GitHub Pages 10 分鐘的 HTTP 快取），離線時才用 SW 快取
   e.respondWith(
-    fetch(e.request)
+    fetch(new Request(e.request.url, { cache: 'no-cache', credentials: 'same-origin' }))
       .then((r) => { const copy = r.clone(); caches.open(VERSION).then((c) => c.put(e.request, copy)); return r; })
       .catch(() => caches.match(e.request, { ignoreSearch: true }).then((r) => r || caches.match('index.html')))
   );
