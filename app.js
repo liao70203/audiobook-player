@@ -248,9 +248,37 @@ function parseVtt(text) {
     const [a, b] = lines[ti].split('-->').map((x) => x.trim().split(' ')[0]);
     const id = ti > 0 ? lines[ti - 1] : '';
     const kind = (id.match(/-(t|p|s)$/) || [])[1] || 's';
-    cues.push({ start: toSec(a), end: toSec(b), text: lines.slice(ti + 1).join(''), kind });
+    cues.push(...splitCue({ start: toSec(a), end: toSec(b), text: lines.slice(ti + 1).join(''), kind }));
   }
   return cues;
+}
+
+// 一段字幕可能有好幾句：在標點處切成短句，時間依字數與標點停頓分配
+const CUE_MAX = 24; // 一次最多高亮的字數（單一子句本身更長時例外）
+const CUE_GAP = { t: 1.5, p: 1, s: 0.5 }; // 段尾的靜音，與 config.json 的 pauses_sec 一致
+function splitCue(c) {
+  if (c.kind === 't' || c.text.length <= CUE_MAX) return [c];
+  const clauses = c.text.match(/[^，、；：。！？…]*(?:[，、；：。！？…]+[」』”’）》】]*|$)/g).filter(Boolean);
+  const parts = [];
+  for (const s of clauses) {
+    const last = parts[parts.length - 1];
+    const ended = last && /[。！？；…][」』”’）》】]*$/.test(last);
+    if (last && ((last.length + s.length <= CUE_MAX && !ended) || last.length < 5 || s.length < 4)) parts[parts.length - 1] += s;
+    else parts.push(s);
+  }
+  if (parts.length < 2) return [c];
+  const weight = (s) => [...s].reduce((n, ch) => n + (/[。！？；…]/.test(ch) ? 3 : /[，、：]/.test(ch) ? 2 : /[一-鿿]/.test(ch) ? 1 : /[A-Za-z0-9]/.test(ch) ? 0.5 : 0), 0);
+  const w = parts.map(weight);
+  const tail = weight(parts[parts.length - 1].match(/[^一-鿿A-Za-z0-9]*$/)[0]); // 句尾標點的停頓已算在段尾靜音
+  const total = w.reduce((a, b) => a + b, 0) - tail || 1;
+  const speech = Math.max((c.end - c.start) * 0.5, c.end - c.start - CUE_GAP[c.kind]);
+  let acc = 0;
+  return parts.map((text, i) => {
+    const start = c.start + (speech * acc) / total;
+    acc += w[i];
+    const lastPart = i === parts.length - 1;
+    return { start, end: lastPart ? c.end : c.start + (speech * acc) / total, text, kind: lastPart ? c.kind : 's' };
+  });
 }
 
 function renderTranscript() {
@@ -485,10 +513,12 @@ function setPlayIcon() {
   if ('mediaSession' in navigator) navigator.mediaSession.playbackState = audio.paused ? 'paused' : 'playing';
 }
 let seeking = false;
+function paintSeek() { $('seek').style.setProperty('--p', $('seek').value / 10 + '%'); }
 function updateTime() {
   $('tCur').textContent = fmt(audio.currentTime);
   $('tDur').textContent = fmt(audio.duration);
   if (!seeking && audio.duration) $('seek').value = Math.round((audio.currentTime / audio.duration) * 1000);
+  paintSeek();
 }
 function setRateLabel() {
   const r = store.get('rate', 1);
@@ -792,7 +822,7 @@ for (const [kind, id] of Object.entries(importInputs)) {
 }
 
 const seekEl = $('seek');
-seekEl.addEventListener('input', () => { seeking = true; $('tCur').textContent = fmt((seekEl.value / 1000) * (audio.duration || 0)); });
+seekEl.addEventListener('input', () => { seeking = true; paintSeek(); $('tCur').textContent = fmt((seekEl.value / 1000) * (audio.duration || 0)); });
 seekEl.addEventListener('change', () => { if (audio.duration) audio.currentTime = (seekEl.value / 1000) * audio.duration; seeking = false; });
 
 $('transcript').addEventListener('click', (e) => {
