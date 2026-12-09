@@ -81,7 +81,8 @@ const idb = (() => {
 class DriveAuthError extends Error {}
 const drive = {
   cfg: window.TINGSHU_CONFIG || {},
-  SCOPE: 'https://www.googleapis.com/auth/drive.readonly',
+  // 唯讀讀書；appdata 只能存取本播放器專用的隱藏資料夾（存聽書進度），碰不到其他檔案
+  SCOPE: 'https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.appdata',
   API: 'https://www.googleapis.com/drive/v3/',
   ids: null,            // { root, books, bookFolders: {name: id} }
   files: new Map(),     // bookId -> Map(fileName -> fileId)
@@ -113,12 +114,16 @@ const drive = {
     if (h.get('state') !== sessionStorage.getItem('gdrive-state')) return '登入驗證失敗，請再試一次';
     sessionStorage.removeItem('gdrive-state');
     store.set('gdrive', { token: h.get('access_token'), exp: Date.now() + (+h.get('expires_in') || 3600) * 1000 });
+    const granted = h.get('scope');
+    if (granted && !granted.split(' ').some((s) => s.endsWith('drive.appdata'))) store.set('sync-noscope', true);
+    else localStorage.removeItem('sync-noscope');
     return 'ok';
   },
   logout() {
     const t = store.get('gdrive', null);
     if (t) fetch('https://oauth2.googleapis.com/revoke?token=' + encodeURIComponent(t.token), { method: 'POST' }).catch(() => {});
     localStorage.removeItem('gdrive'); localStorage.removeItem('gdrive-ids');
+    localStorage.removeItem('sync-file'); localStorage.removeItem('sync-noscope');
     this.ids = null; this.files.clear(); this.blobs.clear();
   },
   async req(path, params = {}, as = 'json') {
@@ -207,13 +212,119 @@ const drive = {
   },
 };
 
+/* ---------------- 進度同步（雲端硬碟 appDataFolder/progress.json） ---------------- */
+// 每本書一筆 {ch, t, at}，以 at（最後聽的時間）較新者為準。檔案只有這個播放器看得到，不佔雲端硬碟空間。
+const sync = {
+  NAME: 'progress.json',
+  busy: null,
+  lastPushed: '',
+  get ready() { return drive.enabled && !!drive.token() && !store.get('sync-noscope', false); },
+  localAll() {
+    const out = {};
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k.startsWith('progress:')) { const v = store.get(k, null); if (v && v.at) out[k.slice(9)] = v; }
+    }
+    return out;
+  },
+  async call(url, opts = {}) {
+    const tok = drive.token();
+    if (!tok) throw new DriveAuthError('雲端硬碟連線已過期');
+    const r = await fetch(url, { ...opts, headers: { Authorization: 'Bearer ' + tok, ...(opts.headers || {}) } });
+    if (r.status === 401) throw new DriveAuthError('雲端硬碟連線已過期');
+    if (r.status === 403) {
+      const msg = await r.text().catch(() => '');
+      if (/insufficient|scope/i.test(msg)) { store.set('sync-noscope', true); renderDriveBar(); }
+      throw new Error('沒有進度同步權限');
+    }
+    if (r.status === 404) { localStorage.removeItem('sync-file'); throw new Error('進度檔不見了'); }
+    if (!r.ok) throw new Error('進度同步失敗 ' + r.status);
+    return r;
+  },
+  async fileId() {
+    let id = store.get('sync-file', null);
+    if (id) return id;
+    const q = new URLSearchParams({ spaces: 'appDataFolder', q: `name='${this.NAME}' and trashed=false`, fields: 'files(id,modifiedTime)', orderBy: 'modifiedTime desc' });
+    const r = await (await this.call(drive.API + 'files?' + q)).json();
+    id = r.files.length ? r.files[0].id : null;
+    if (id) store.set('sync-file', id);
+    return id;
+  },
+  async remote() {
+    const id = await this.fileId();
+    if (!id) return { id: null, data: {} };
+    const r = await this.call(drive.API + 'files/' + id + '?alt=media');
+    let data = {};
+    try { data = await r.json(); } catch { /* 空檔或格式錯 */ }
+    return { id, data: data && typeof data === 'object' ? data : {} };
+  },
+  // 下載雲端進度並併入本機；回傳被更新的書 id 清單
+  merge(remote) {
+    const changed = [];
+    for (const [id, v] of Object.entries(remote)) {
+      if (!v || typeof v.at !== 'number' || typeof v.ch !== 'number') continue;
+      const l = store.get('progress:' + id, null);
+      if (!l || !l.at || v.at > l.at) {
+        if (state.book && state.book.id === id && !audio.paused) continue; // 正在播放的書以這台為準
+        store.set('progress:' + id, { ch: v.ch, t: +v.t || 0, at: v.at });
+        changed.push(id);
+      }
+    }
+    return changed;
+  },
+  run(fn) {
+    // 同一時間只跑一個同步動作，避免兩次上傳互相覆蓋
+    const p = (this.busy || Promise.resolve()).then(fn, fn);
+    this.busy = p.catch(() => {});
+    return p;
+  },
+  pull() {
+    if (!this.ready) return Promise.resolve([]);
+    return this.run(async () => {
+      try { return this.merge((await this.remote()).data); }
+      catch { return []; }
+    });
+  },
+  push() {
+    if (!this.ready) return Promise.resolve();
+    return this.run(async () => {
+      try {
+        const { id, data } = await this.remote();
+        this.merge(data);
+        const all = { ...data, ...this.localAll() };
+        for (const [k, v] of Object.entries(data)) if (all[k].at < v.at) all[k] = v;
+        const body = JSON.stringify(all);
+        if (body === this.lastPushed && id) return;
+        if (id) {
+          await this.call(`https://www.googleapis.com/upload/drive/v3/files/${id}?uploadType=media`,
+            { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body, keepalive: true });
+        } else {
+          const fd = new FormData();
+          fd.append('metadata', new Blob([JSON.stringify({ name: this.NAME, parents: ['appDataFolder'] })], { type: 'application/json' }));
+          fd.append('file', new Blob([body], { type: 'application/json' }));
+          const r = await (await this.call('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', { method: 'POST', body: fd })).json();
+          store.set('sync-file', r.id);
+        }
+        this.lastPushed = body;
+      } catch { /* 沒網路或過期：進度已存在本機，下次再傳 */ }
+    });
+  },
+};
+
 function renderDriveBar() {
   const bar = $('driveBar');
   bar.hidden = !drive.enabled;
   if (!drive.enabled) return;
   const btn = $('btnDrive'), st = $('driveStatus');
   if (drive.token()) {
-    st.textContent = '已連線 Google 雲端硬碟';
+    st.textContent = store.get('sync-noscope', false)
+      ? '已連線 Google 雲端硬碟（進度同步需要重新連線授權）'
+      : '已連線 Google 雲端硬碟 · 進度跨裝置同步';
+    if (store.get('sync-noscope', false)) {
+      btn.textContent = '重新連線';
+      btn.onclick = () => { localStorage.removeItem('sync-noscope'); drive.login(); };
+      return;
+    }
     btn.textContent = '中斷連線';
     btn.onclick = () => { if (confirm('中斷與 Google 雲端硬碟的連線？已下載到這台裝置的書不受影響。')) { drive.logout(); loadLibrary(); } };
   } else if (drive.connected()) {
@@ -375,6 +486,7 @@ async function loadLibrary() {
   }
   state.books = [...map.values()];
   renderLibrary();
+  if (sync.ready) sync.pull().then((ch) => { if (ch.length && !$('viewLibrary').hidden) renderLibrary(); });
 }
 
 function bookDuration(b) { return b.chapters.reduce((a, c) => a + (c.duration || 0), 0); }
@@ -425,7 +537,15 @@ function showView(name) {
 async function openBook(b) {
   if (state.book && state.book.id === b.id) { showView('reader'); setHeader(); updateActive(true); return; }
   saveProgress();
+  if (state.book) sync.push();
   state.book = b;
+  const before = store.get('progress:' + b.id, null);
+  if (sync.ready) {
+    // 先拿其他裝置的最新進度（最多等 4 秒，沒網路就用本機的）
+    const got = await Promise.race([sync.pull(), new Promise((r) => setTimeout(() => r([]), 4000))]);
+    if (state.book !== b) return;
+    if (got.includes(b.id) && before) toast('已接續其他裝置的進度');
+  }
   const p = store.get('progress:' + b.id, { ch: 0, t: 0 });
   showView('reader');
   await loadChapter(Math.min(p.ch, b.chapters.length - 1), p.t, false);
@@ -485,9 +605,11 @@ async function loadChapter(i, startAt = 0, autoplay = true) {
   renderTranscript();
   audio.src = srcs.src;
   audio.playbackRate = store.get('rate', 1);
+  state.pendingStart = startAt; // 音檔載入前 currentTime 還是 0，存進度時改用這個值
   audio.addEventListener('loadedmetadata', function once() {
     audio.removeEventListener('loadedmetadata', once);
     if (startAt > 0 && startAt < audio.duration - 1) audio.currentTime = startAt;
+    state.pendingStart = null;
     updateActive(true);
     updateTime();
   });
@@ -501,7 +623,8 @@ async function loadChapter(i, startAt = 0, autoplay = true) {
 
 function saveProgress() {
   if (!state.book || state.ch < 0) return;
-  store.set('progress:' + state.book.id, { ch: state.ch, t: audio.currentTime || 0, at: Date.now() });
+  const t = state.pendingStart != null ? state.pendingStart : audio.currentTime || 0;
+  store.set('progress:' + state.book.id, { ch: state.ch, t, at: Date.now() });
 }
 
 /* ---------------- 播放控制 ---------------- */
@@ -786,7 +909,7 @@ async function handleImport(kind, files) {
 /* ---------------- 事件 ---------------- */
 audio.addEventListener('timeupdate', () => { updateTime(); updateActive(); });
 audio.addEventListener('play', setPlayIcon);
-audio.addEventListener('pause', () => { setPlayIcon(); saveProgress(); });
+audio.addEventListener('pause', () => { setPlayIcon(); saveProgress(); sync.push(); });
 audio.addEventListener('seeked', () => { updateActive(true); saveProgress(); });
 audio.addEventListener('ended', () => {
   if (state.sleep && state.sleep.type === 'chapter') { setSleep(0); toast('本章結束，已暫停'); saveProgress(); return; }
@@ -794,9 +917,29 @@ audio.addEventListener('ended', () => {
   else toast('全書聽完了');
 });
 audio.addEventListener('error', () => { if (audio.src) toast('音檔無法播放，請確認伺服器仍在執行'); });
-setInterval(() => { if (!audio.paused) saveProgress(); }, 5000);
-window.addEventListener('pagehide', saveProgress);
-document.addEventListener('visibilitychange', () => { if (document.hidden) saveProgress(); });
+let syncTick = 0;
+setInterval(() => {
+  if (audio.paused) return;
+  saveProgress();
+  if (++syncTick % 6 === 0) sync.push(); // 播放中每 30 秒同步一次
+}, 5000);
+window.addEventListener('pagehide', () => { saveProgress(); sync.push(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { saveProgress(); sync.push(); return; }
+  // 回到這個分頁或 App：若沒在播放，拿其他裝置的最新進度
+  if (audio.paused && sync.ready) {
+    sync.pull().then((ch) => {
+      if (!ch.length) return;
+      if (!$('viewLibrary').hidden) renderLibrary();
+      else if (state.book && ch.includes(state.book.id)) {
+        const p = store.get('progress:' + state.book.id);
+        toast('已接續其他裝置的進度');
+        if (p.ch !== state.ch) loadChapter(Math.min(p.ch, state.book.chapters.length - 1), p.t, false);
+        else if (audio.duration) { audio.currentTime = p.t; updateActive(true); }
+      }
+    });
+  }
+});
 
 $('btnPlay').onclick = togglePlay;
 $('btnBack15').onclick = () => skip(-15);
