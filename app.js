@@ -1,4 +1,4 @@
-/* 聽書 PWA：書庫、播放、同步字幕、進度記憶、離線下載 / 資料夾匯入 */
+/* 聽書 PWA：書庫、播放、同步字幕、進度記憶、書籤筆記、全書搜尋、離線下載 / 資料夾匯入 */
 'use strict';
 
 const $ = (id) => document.getElementById(id);
@@ -43,6 +43,19 @@ const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
   set(k, v) { localStorage.setItem(k, JSON.stringify(v)); },
 };
+const mk = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+};
+const fmtMB = (n) => (n >= 1e9 ? (n / 1e9).toFixed(1) + ' GB' : Math.max(1, Math.round(n / 1e6)) + ' MB');
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+async function fetchOk(url, as) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error('伺服器回應 ' + r.status);
+  return r[as]();
+}
 
 /* ---------------- IndexedDB（離線書籍） ---------------- */
 const idb = (() => {
@@ -72,7 +85,10 @@ const idb = (() => {
     delBook: (id) => tx('books', 'readwrite', (s) => s.delete(id)),
     getFile: (k) => tx('files', 'readonly', (s) => s.get(k)),
     putFile: (k, v) => tx('files', 'readwrite', (s) => s.put(v, k)),
-    delFile: (k) => tx('files', 'readwrite', (s) => s.delete(k)),
+    // 刪掉一本書所有章節的音檔與字幕（同一個交易）
+    delBookFiles: (rec) => tx('files', 'readwrite', (s) => {
+      for (const c of rec.chapters) { s.delete(c.mp3Key); if (c.vttKey) s.delete(c.vttKey); }
+    }),
   };
 })();
 
@@ -123,7 +139,7 @@ const drive = {
     const t = store.get('gdrive', null);
     if (t) fetch('https://oauth2.googleapis.com/revoke?token=' + encodeURIComponent(t.token), { method: 'POST' }).catch(() => {});
     localStorage.removeItem('gdrive'); localStorage.removeItem('gdrive-ids');
-    localStorage.removeItem('sync-file'); localStorage.removeItem('sync-noscope');
+    localStorage.removeItem('sync-file'); localStorage.removeItem('sync-notes-file'); localStorage.removeItem('sync-noscope');
     this.ids = null; this.files.clear(); this.blobs.clear();
   },
   async req(path, params = {}, as = 'json') {
@@ -190,11 +206,15 @@ const drive = {
     if (!id) throw new Error('雲端硬碟裡找不到 ' + name + '（可能還在同步）');
     return id;
   },
+  // 直接下載一章（不放進記憶體快取；下載整本書到裝置時用）
+  async fetchMp3(b, i) {
+    const bl = await this.req('files/' + (await this.fileId(b, b.chapters[i].mp3)), { alt: 'media' }, 'blob');
+    return bl.type ? bl : new Blob([bl], { type: 'audio/mpeg' });
+  },
   async mp3(b, i) {
     const key = `${b.id}/${i}`;
     if (!this.blobs.has(key)) {
-      const p = this.fileId(b, b.chapters[i].mp3).then((id) => this.req('files/' + id, { alt: 'media' }, 'blob'))
-        .then((bl) => (bl.type ? bl : new Blob([bl], { type: 'audio/mpeg' })));
+      const p = this.fetchMp3(b, i);
       p.catch(() => this.blobs.delete(key));
       this.blobs.set(key, p);
     }
@@ -212,12 +232,53 @@ const drive = {
   },
 };
 
-/* ---------------- 進度同步（雲端硬碟 appDataFolder/progress.json） ---------------- */
-// 每本書一筆 {ch, t, at}，以 at（最後聽的時間）較新者為準。檔案只有這個播放器看得到，不佔雲端硬碟空間。
+/* ---------------- 雲端同步（雲端硬碟 appDataFolder） ---------------- */
+// progress.json：每本書一筆 {ch, t, at}；notes.json：{書id: {筆記id: {..., at}}}。都以 at（最後修改時間）較新者為準。
+// 檔案只有這個播放器看得到，不佔雲端硬碟空間。
+class AppFile {
+  constructor(name, key) { this.name = name; this.key = key; this.lastPushed = ''; }
+  forget() { localStorage.removeItem(this.key); this.lastPushed = ''; }
+  async id() {
+    let id = store.get(this.key, null);
+    if (id) return id;
+    const q = new URLSearchParams({ spaces: 'appDataFolder', q: `name='${this.name}' and trashed=false`, fields: 'files(id,modifiedTime)', orderBy: 'modifiedTime desc' });
+    const r = await (await sync.call(drive.API + 'files?' + q)).json();
+    id = r.files.length ? r.files[0].id : null;
+    if (id) store.set(this.key, id);
+    return id;
+  }
+  async read() {
+    const id = await this.id();
+    if (!id) return { id: null, data: {} };
+    let r;
+    try { r = await sync.call(drive.API + 'files/' + id + '?alt=media'); }
+    catch (e) { if (e.status === 404) this.forget(); throw e; }
+    let data = {};
+    try { data = await r.json(); } catch { /* 空檔或格式錯 */ }
+    return { id, data: data && typeof data === 'object' ? data : {} };
+  }
+  async write(id, body) {
+    if (body === this.lastPushed && id) return;
+    if (id) {
+      // keepalive 讓關閉頁面時也能送出，但只接受 64KB 以內
+      const keepalive = new Blob([body]).size < 60000;
+      try {
+        await sync.call(`https://www.googleapis.com/upload/drive/v3/files/${id}?uploadType=media`,
+          { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body, keepalive });
+      } catch (e) { if (e.status === 404) this.forget(); throw e; }
+    } else {
+      const fd = new FormData();
+      fd.append('metadata', new Blob([JSON.stringify({ name: this.name, parents: ['appDataFolder'] })], { type: 'application/json' }));
+      fd.append('file', new Blob([body], { type: 'application/json' }));
+      const r = await (await sync.call('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', { method: 'POST', body: fd })).json();
+      store.set(this.key, r.id);
+    }
+    this.lastPushed = body;
+  }
+}
+
 const sync = {
-  NAME: 'progress.json',
   busy: null,
-  lastPushed: '',
   get ready() { return drive.enabled && !!drive.token() && !store.get('sync-noscope', false); },
   localAll() {
     const out = {};
@@ -235,28 +296,10 @@ const sync = {
     if (r.status === 403) {
       const msg = await r.text().catch(() => '');
       if (/insufficient|scope/i.test(msg)) { store.set('sync-noscope', true); renderDriveBar(); }
-      throw new Error('沒有進度同步權限');
+      throw new Error('沒有同步權限');
     }
-    if (r.status === 404) { localStorage.removeItem('sync-file'); throw new Error('進度檔不見了'); }
-    if (!r.ok) throw new Error('進度同步失敗 ' + r.status);
+    if (!r.ok) { const e = new Error('同步失敗 ' + r.status); e.status = r.status; throw e; }
     return r;
-  },
-  async fileId() {
-    let id = store.get('sync-file', null);
-    if (id) return id;
-    const q = new URLSearchParams({ spaces: 'appDataFolder', q: `name='${this.NAME}' and trashed=false`, fields: 'files(id,modifiedTime)', orderBy: 'modifiedTime desc' });
-    const r = await (await this.call(drive.API + 'files?' + q)).json();
-    id = r.files.length ? r.files[0].id : null;
-    if (id) store.set('sync-file', id);
-    return id;
-  },
-  async remote() {
-    const id = await this.fileId();
-    if (!id) return { id: null, data: {} };
-    const r = await this.call(drive.API + 'files/' + id + '?alt=media');
-    let data = {};
-    try { data = await r.json(); } catch { /* 空檔或格式錯 */ }
-    return { id, data: data && typeof data === 'object' ? data : {} };
   },
   // 下載雲端進度並併入本機；回傳被更新的書 id 清單
   merge(remote) {
@@ -278,37 +321,80 @@ const sync = {
     this.busy = p.catch(() => {});
     return p;
   },
-  pull() {
-    if (!this.ready) return Promise.resolve([]);
-    return this.run(async () => {
-      try { return this.merge((await this.remote()).data); }
-      catch { return []; }
-    });
+  // 能同步才做、排隊執行、出錯（沒網路、過期）就回傳 fallback：資料都已存在本機，下次再同步
+  task(fallback, fn) {
+    if (!this.ready) return Promise.resolve(fallback);
+    return this.run(async () => { try { return await fn(); } catch { return fallback; } });
   },
+  // 回傳被其他裝置更新的書 id 清單
+  pull() { return this.task([], async () => this.merge((await this.progress.read()).data)); },
   push() {
-    if (!this.ready) return Promise.resolve();
-    return this.run(async () => {
-      try {
-        const { id, data } = await this.remote();
-        this.merge(data);
-        const all = { ...data, ...this.localAll() };
-        for (const [k, v] of Object.entries(data)) if (all[k].at < v.at) all[k] = v;
-        const body = JSON.stringify(all);
-        if (body === this.lastPushed && id) return;
-        if (id) {
-          await this.call(`https://www.googleapis.com/upload/drive/v3/files/${id}?uploadType=media`,
-            { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body, keepalive: true });
-        } else {
-          const fd = new FormData();
-          fd.append('metadata', new Blob([JSON.stringify({ name: this.NAME, parents: ['appDataFolder'] })], { type: 'application/json' }));
-          fd.append('file', new Blob([body], { type: 'application/json' }));
-          const r = await (await this.call('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id', { method: 'POST', body: fd })).json();
-          store.set('sync-file', r.id);
-        }
-        this.lastPushed = body;
-      } catch { /* 沒網路或過期：進度已存在本機，下次再傳 */ }
+    return this.task(undefined, async () => {
+      const { id, data } = await this.progress.read();
+      this.merge(data);
+      const all = { ...data, ...this.localAll() };
+      for (const [k, v] of Object.entries(data)) if (all[k].at < v.at) all[k] = v;
+      await this.progress.write(id, JSON.stringify(all));
     });
   },
+  // 書籤與筆記：回傳本機是否有變動
+  pullNotes() { return this.task(false, async () => notes.merge((await this.notes.read()).data)); },
+  pushNotes() {
+    return this.task(undefined, async () => {
+      const { id, data } = await this.notes.read();
+      notes.merge(data);
+      await this.notes.write(id, JSON.stringify(notes.all()));
+    });
+  },
+};
+sync.progress = new AppFile('progress.json', 'sync-file');
+sync.notes = new AppFile('notes.json', 'sync-notes-file');
+
+/* ---------------- 書籤與筆記（本機） ---------------- */
+// localStorage 'notes'：{書id: {筆記id: {id, ch, t, chTitle, text, note, at}}}；刪除時留下 {id, del, at} 墓碑，同步時才不會被別台裝置加回來
+const notes = {
+  cache: null, // 解析過的 localStorage 'notes'，避免每次都重新 JSON.parse
+  all() { return this.cache || (this.cache = store.get('notes', {})); },
+  save(all) { this.cache = all; store.set('notes', all); },
+  list(bookId) {
+    return Object.values(this.all()[bookId] || {}).filter((n) => !n.del)
+      .sort((a, b) => a.ch - b.ch || a.t - b.t);
+  },
+  put(bookId, n) {
+    const all = this.all();
+    const { del, ...clean } = n;
+    (all[bookId] = all[bookId] || {})[n.id] = { ...clean, at: Date.now() };
+    this.save(all);
+    this.changed();
+  },
+  remove(bookId, id) {
+    const all = this.all();
+    if (!all[bookId] || !all[bookId][id]) return;
+    all[bookId][id] = { id, del: true, at: Date.now() };
+    this.save(all);
+    this.changed();
+  },
+  merge(remote) {
+    const all = this.all();
+    let changed = false;
+    for (const [bid, m] of Object.entries(remote || {})) {
+      if (!m || typeof m !== 'object') continue;
+      for (const [id, v] of Object.entries(m)) {
+        if (!v || typeof v.at !== 'number') continue;
+        const l = all[bid] && all[bid][id];
+        if (!l || v.at > l.at) { (all[bid] = all[bid] || {})[id] = v; changed = true; }
+      }
+    }
+    if (changed) { this.save(all); markCues(); }
+    return changed;
+  },
+  timer: null,
+  changed() {
+    markCues();
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => { this.timer = null; sync.pushNotes(); }, 1500);
+  },
+  flush() { if (this.timer) { clearTimeout(this.timer); this.timer = null; sync.pushNotes(); } },
 };
 
 function renderDriveBar() {
@@ -392,14 +478,18 @@ function splitCue(c) {
   });
 }
 
+// 字幕區只顯示一行提示（載入中、失敗等）
+function transcriptNote(text) {
+  const box = $('transcript');
+  box.textContent = '';
+  box.appendChild(mk('p', 'loading', text));
+}
+
 function renderTranscript() {
   const box = $('transcript');
   box.textContent = '';
   state.cueEls = [];
-  if (!state.cues.length) {
-    box.innerHTML = '<p class="loading">這一章沒有字幕檔</p>';
-    return;
-  }
+  if (!state.cues.length) { transcriptNote('這一章沒有字幕檔'); return; }
   let p = null;
   state.cues.forEach((c, i) => {
     let el;
@@ -437,12 +527,35 @@ function updateActive(force = false) {
   if (i === state.active && !force) return;
   const prev = state.active;
   state.active = i;
-  state.cueEls.forEach((el, k) => {
-    if (k === i) el.className = 'cue active';
-    else if (k < i) { if (el.className !== 'cue done') el.className = 'cue done'; }
-    else if (el.className !== 'cue') el.className = 'cue';
-  });
+  // 只更新上一句到這一句之間的句子（剛載入或強制更新時才整章掃一遍）
+  const els = state.cueEls;
+  const from = force || prev < 0 ? 0 : Math.min(prev, i);
+  const to = force || prev < 0 ? els.length - 1 : Math.max(prev, i);
+  for (let k = Math.max(0, from); k <= to; k++) {
+    els[k].classList.toggle('active', k === i);
+    els[k].classList.toggle('done', k < i);
+  }
   if (i >= 0 && state.follow) scrollToCue(i, prev < 0 || force ? 'auto' : 'smooth');
+}
+
+// 有書籤的句子加上記號
+function markCues() {
+  if (!state.book || !state.cueEls.length) return;
+  const marked = new Set();
+  for (const n of notes.list(state.book.id)) if (n.ch === state.ch) marked.add(findCue(n.t + 0.05));
+  state.cueEls.forEach((el, k) => el.classList.toggle('marked', marked.has(k)));
+}
+
+// 跳到某章某秒（書籤、搜尋結果用）；原本在播放就繼續播放
+async function jumpTo(ch, t) {
+  state.follow = true;
+  $('btnFollow').hidden = true;
+  if (ch === state.ch && audio.src) {
+    audio.currentTime = t + 0.01;
+    updateActive(true);
+  } else {
+    await loadChapter(ch, t + 0.01, !audio.paused);
+  }
 }
 
 let programmaticScroll = 0;
@@ -468,7 +581,8 @@ async function loadLibrary() {
   }
   let cloud = [];
   renderDriveBar();
-  if (drive.enabled && drive.token()) {
+  $('netNote').hidden = navigator.onLine;
+  if (drive.enabled && drive.token() && navigator.onLine) {
     try { cloud = await drive.library(); }
     catch (e) { if (!(e instanceof DriveAuthError)) toast(e.message, 4000); }
     renderDriveBar();
@@ -499,27 +613,79 @@ function bookProgress(b) {
   return Math.min(1, (before + p.t) / total);
 }
 
+// 離線版本（IndexedDB 裡的紀錄）與還沒下載的章數
+const offlineOf = (b) => (b.source === 'local' ? b : b.offline || null);
+const missingOffline = (b) => { const off = offlineOf(b); return b.chapters.length - (off ? off.chapters.length : 0); };
+const offlineBytes = (off) => off.chapters.reduce((a, c) => a + (c.bytes || 0), 0);
+// 這本書在電腦伺服器或雲端硬碟上的版本（匯入的書可能沒有）
+const remoteOf = (b) => (b.source === 'local' ? b.server : b);
+
+// 一章的字幕文字：離線檔 → 雲端硬碟 → 電腦伺服器
+async function chapterVtt(b, i) {
+  const off = offlineOf(b), oc = off && off.chapters[i];
+  if (oc && oc.vttKey) {
+    const v = await idb.getFile(oc.vttKey);
+    if (v != null) return typeof v === 'string' ? v : v.text();
+  }
+  const srv = remoteOf(b), sc = srv && srv.chapters[i];
+  if (!sc) return '';
+  if (srv.source === 'drive') return drive.vtt(srv, i);
+  return sc.vtt ? fetchOk(BOOKS_BASE + encPath(sc.vtt), 'text') : '';
+}
+
 function renderLibrary() {
   const list = $('libraryList');
   list.textContent = '';
   $('libraryEmpty').hidden = state.books.length > 0;
   for (const b of state.books) {
-    const btn = document.createElement('button');
-    btn.className = 'book';
+    // 外層不用 <button>，因為裡面還有「下載」按鈕
+    const row = mk('div', 'book');
+    row.tabIndex = 0;
+    row.setAttribute('role', 'button');
     const pct = Math.round(bookProgress(b) * 100);
     const done = b.total && b.chapters.length < b.total ? `（已完成 ${b.chapters.length}/${b.total} 章）` : '';
-    const badge = b.source === 'local' || b.offline ? '離線可聽' : b.source === 'drive' ? '雲端硬碟' : '電腦串流';
-    btn.innerHTML = `
+    const off = offlineOf(b), miss = missingOffline(b);
+    const badge = off && miss <= 0 ? '離線可聽' : off ? '部分離線' : b.source === 'drive' ? '雲端硬碟' : '電腦串流';
+    const size = off && offlineBytes(off) ? ` · 佔 ${fmtMB(offlineBytes(off))}` : '';
+    row.innerHTML = `
       <div class="cover"></div>
       <div><h2></h2><div class="meta"></div><div class="bar"><i style="width:${pct}%"></i></div></div>
-      <span class="badge"></span>`;
-    btn.querySelector('.cover').textContent = (b.title.match(/[一-鿿]/) || [b.title[0]])[0];
-    btn.querySelector('h2').textContent = b.title;
-    btn.querySelector('.meta').textContent = `${b.chapters.length} 章 · ${fmtLong(bookDuration(b))}${pct ? ` · 已聽 ${pct}%` : ''}${done}`;
-    btn.querySelector('.badge').textContent = badge;
-    btn.onclick = () => openBook(b);
-    list.appendChild(btn);
+      <div class="side"><span class="badge"></span></div>`;
+    row.querySelector('.cover').textContent = (b.title.match(/[一-鿿]/) || [b.title[0]])[0];
+    row.querySelector('h2').textContent = b.title;
+    row.querySelector('.meta').textContent = `${b.chapters.length} 章 · ${fmtLong(bookDuration(b))}${pct ? ` · 已聽 ${pct}%` : ''}${size}${done}`;
+    row.querySelector('.badge').textContent = badge;
+    const dl = downloadButton(b);
+    if (dl) row.querySelector('.side').appendChild(dl);
+    row.onclick = () => openBook(b);
+    row.onkeydown = (e) => { if (e.target === row && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); openBook(b); } };
+    list.appendChild(row);
   }
+  renderStorage();
+}
+
+function downloadButton(b) {
+  if (b.source === 'local') return null; // 匯入的書本來就在裝置上
+  const d = downloads.get(b.id), miss = missingOffline(b);
+  if (!d && miss <= 0) return null;
+  const btn = mk('button', 'dl-btn');
+  btn.innerHTML = '<svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg><span></span>';
+  btn.lastChild.textContent = d ? `下載中 ${d.i}/${d.n}` : offlineOf(b) ? `補下載 ${miss} 章` : '下載';
+  btn.disabled = !!d;
+  btn.setAttribute('aria-label', d ? `正在下載「${b.title}」` : `把「${b.title}」下載到這台裝置`);
+  btn.onclick = (e) => { e.stopPropagation(); downloadOffline(b); };
+  return btn;
+}
+
+async function renderStorage() {
+  const p = $('storageInfo');
+  if (!navigator.storage || !navigator.storage.estimate) { p.hidden = true; return; }
+  try {
+    const { usage = 0, quota = 0 } = await navigator.storage.estimate();
+    const n = state.books.filter(offlineOf).length;
+    p.hidden = !n;
+    p.textContent = `這台裝置有 ${n} 本書可離線收聽，共用了 ${fmtMB(usage)}${quota ? `（瀏覽器上限約 ${fmtMB(quota)}）` : ''}`;
+  } catch { p.hidden = true; }
 }
 
 /* ---------------- 開書 / 章節 ---------------- */
@@ -529,6 +695,8 @@ function showView(name) {
   $('viewReader').hidden = lib;
   $('btnBack').hidden = lib;
   $('btnChapters').hidden = lib;
+  $('btnSearch').hidden = lib;
+  $('btnNotes').hidden = lib;
   $('btnImport').hidden = !lib;
   $('playerBar').hidden = lib && !state.book;
   if (lib) { $('pageTitle').textContent = '聽書'; $('pageSub').textContent = state.book ? `正在聽：${state.book.title}` : ''; }
@@ -539,16 +707,24 @@ async function openBook(b) {
   saveProgress();
   if (state.book) sync.push();
   state.book = b;
-  const before = store.get('progress:' + b.id, null);
-  if (sync.ready) {
-    // 先拿其他裝置的最新進度（最多等 4 秒，沒網路就用本機的）
-    const got = await Promise.race([sync.pull(), new Promise((r) => setTimeout(() => r([]), 4000))]);
-    if (state.book !== b) return;
-    if (got.includes(b.id) && before) toast('已接續其他裝置的進度');
-  }
+  const hadLocal = !!store.get('progress:' + b.id, null);
+  // 不等雲端：先用本機進度開書，同時去拿其他裝置的進度，比較新的話再跳過去
+  const pulled = sync.ready ? sync.pull() : null;
+  if (sync.ready) sync.pullNotes();
   const p = store.get('progress:' + b.id, { ch: 0, t: 0 });
   showView('reader');
   await loadChapter(Math.min(p.ch, b.chapters.length - 1), p.t, false);
+  if (pulled && (await pulled).includes(b.id) && hadLocal) applyRemoteProgress(b);
+}
+
+// 其他裝置的進度比較新（已併入本機）：還沒開始播放才跳過去，正在聽就以這台為準
+function applyRemoteProgress(b) {
+  if (state.book !== b || !audio.paused) return;
+  const p = store.get('progress:' + b.id, null);
+  if (!p) return;
+  toast('已接續其他裝置的進度');
+  if (p.ch === state.ch && audio.readyState >= 1) { audio.currentTime = p.t; updateActive(true); }
+  else loadChapter(Math.min(p.ch, b.chapters.length - 1), p.t, false);
 }
 
 function setHeader() {
@@ -558,30 +734,19 @@ function setHeader() {
   $('chapterLabel').textContent = c ? c.title : '';
 }
 
-// 回傳 {audioSrc, vttText}；優先用離線檔
+// 一章的音檔與字幕，優先用離線檔；回傳 {src, vtt, blob}（blob: src 是用完要釋放的 object URL）
 async function chapterSources(b, i) {
-  const c = b.chapters[i];
-  const off = b.source === 'local' ? b : b.offline;
-  const oc = off && off.chapters[i];
-  if (oc) {
-    const blob = await idb.getFile(oc.mp3Key);
-    if (blob) {
-      const vtt = oc.vttKey ? await idb.getFile(oc.vttKey) : null;
-      return { src: URL.createObjectURL(blob), vtt: typeof vtt === 'string' ? vtt : vtt ? await vtt.text() : '', blob: true };
-    }
-  }
-  const srv = b.source === 'local' ? b.server : b;
+  const off = offlineOf(b), oc = off && off.chapters[i];
+  const mp3 = oc && (await idb.getFile(oc.mp3Key));
+  const vtt = chapterVtt(b, i).catch((e) => { if (e instanceof DriveAuthError) throw e; return ''; }); // 沒字幕也能聽
+  if (mp3) return { src: URL.createObjectURL(mp3), vtt: await vtt, blob: true };
+  const srv = remoteOf(b);
   if (srv && srv.source === 'drive') {
-    const [blob, vtt] = await Promise.all([drive.mp3(srv, i), drive.vtt(srv, i).catch((e) => { if (e instanceof DriveAuthError) throw e; return ''; })]);
+    const [blob, text] = await Promise.all([drive.mp3(srv, i), vtt]);
     drive.prefetch(srv, i);
-    return { src: URL.createObjectURL(blob), vtt, blob: true };
+    return { src: URL.createObjectURL(blob), vtt: text, blob: true };
   }
-  const sc = srv ? srv.chapters[i] : c;
-  let vtt = '';
-  if (sc.vtt) {
-    try { vtt = await (await fetch(BOOKS_BASE + encPath(sc.vtt))).text(); } catch { /* 無字幕 */ }
-  }
-  return { src: BOOKS_BASE + encPath(sc.mp3), vtt };
+  return { src: BOOKS_BASE + encPath((srv || b).chapters[i].mp3), vtt: await vtt };
 }
 
 async function loadChapter(i, startAt = 0, autoplay = true) {
@@ -589,20 +754,21 @@ async function loadChapter(i, startAt = 0, autoplay = true) {
   if (!b || i < 0 || i >= b.chapters.length) return;
   state.ch = i;
   setHeader();
-  $('transcript').innerHTML = `<p class="loading">${b.source === 'drive' && !b.offline ? '從雲端硬碟下載本章……' : '載入中……'}</p>`;
+  transcriptNote(b.source === 'drive' && !b.offline ? '從雲端硬碟下載本章……' : '載入中……');
   let srcs;
   try { srcs = await chapterSources(b, i); }
   catch (e) {
-    if (e instanceof DriveAuthError) { $('transcript').innerHTML = '<p class="loading">雲端硬碟連線已過期</p>'; onDriveExpired(); return; }
-    $('transcript').innerHTML = '<p class="loading"></p>';
-    $('transcript').firstChild.textContent = '讀取章節失敗：' + e.message;
-    toast('讀取章節失敗：' + e.message, 4000); return;
+    if (e instanceof DriveAuthError) { transcriptNote('雲端硬碟連線已過期'); onDriveExpired(); return; }
+    transcriptNote('讀取章節失敗：' + e.message);
+    toast('讀取章節失敗：' + e.message, 4000);
+    return;
   }
   if (state.book !== b || state.ch !== i) return; // 下載期間使用者已切換章節
   if (state.objectUrl) URL.revokeObjectURL(state.objectUrl);
   state.objectUrl = srcs.blob ? srcs.src : null;
   state.cues = parseVtt(srcs.vtt || '');
   renderTranscript();
+  markCues();
   audio.src = srcs.src;
   audio.playbackRate = store.get('rate', 1);
   state.pendingStart = startAt; // 音檔載入前 currentTime 還是 0，存進度時改用這個值
@@ -624,7 +790,10 @@ async function loadChapter(i, startAt = 0, autoplay = true) {
 function saveProgress() {
   if (!state.book || state.ch < 0) return;
   const t = state.pendingStart != null ? state.pendingStart : audio.currentTime || 0;
-  store.set('progress:' + state.book.id, { ch: state.ch, t, at: Date.now() });
+  const key = 'progress:' + state.book.id, old = store.get(key, null);
+  // 位置沒變（例如剛開書跳回上次的位置）就不更新時間戳，免得蓋掉其他裝置較新的進度
+  if (old && old.ch === state.ch && Math.abs(old.t - t) < 0.5) return;
+  store.set(key, { ch: state.ch, t, at: Date.now() });
 }
 
 /* ---------------- 播放控制 ---------------- */
@@ -713,61 +882,254 @@ function openChapters() {
 function renderOfflineBox() {
   const b = state.book, box = $('offlineBox');
   box.textContent = '';
-  const info = document.createElement('span');
-  const btn = document.createElement('button');
-  const off = b.source === 'local' ? b : b.offline;
-  if (off) {
-    info.textContent = `已存在這台裝置（${off.chapters.length} 章），可離線收聽`;
-    btn.textContent = '移除離線檔';
-    btn.onclick = () => removeOffline(b);
+  const info = mk('span');
+  const btns = mk('span', 'offline-btns');
+  const off = offlineOf(b), d = downloads.get(b.id), miss = missingOffline(b);
+  const add = (text, fn, cls) => { const x = mk('button', cls || '', text); x.onclick = fn; btns.appendChild(x); return x; };
+  if (d) {
+    info.textContent = `正在下載到這台裝置：${d.i}/${d.n} 章`;
+    add('下載中……', null).disabled = true;
+  } else if (off && miss <= 0) {
+    const size = offlineBytes(off) ? `，佔 ${fmtMB(offlineBytes(off))}` : '';
+    info.textContent = `已存在這台裝置（${off.chapters.length} 章${size}），可離線收聽`;
+    add('移除離線檔', () => removeOffline(b));
+  } else if (off) {
+    info.textContent = `已下載 ${off.chapters.length}/${b.chapters.length} 章到這台裝置`;
+    add('移除', () => removeOffline(b), 'quiet');
+    add(`補下載 ${miss} 章`, () => downloadOffline(b));
   } else {
     info.textContent = b.source === 'drive' ? '目前從雲端硬碟串流（需要網路）' : '目前是從電腦串流';
-    btn.textContent = '下載到這台裝置';
-    btn.onclick = () => downloadOffline(b, btn);
+    add('下載到這台裝置', () => downloadOffline(b));
   }
-  box.append(info, btn);
+  box.append(info, btns);
 }
 
-async function downloadOffline(b, btn) {
-  btn.disabled = true;
+// 下載中的書：id -> {i: 已完成章數, n: 總章數}
+const downloads = new Map();
+function refreshDownloadUI(b) {
+  if (!$('viewLibrary').hidden) renderLibrary();
+  if ($('dlgChapters').open && state.book && state.book.id === b.id) renderOfflineBox();
+}
+
+// 整本書下載到 IndexedDB。每完成一章就存一次，中斷（沒網路、關掉 App）後再按會從下一章接著下載。
+async function downloadOffline(b) {
+  if (downloads.has(b.id) || b.source === 'local') return;
+  const fromDrive = b.source === 'drive';
+  const n = b.chapters.length;
+  const chapters = b.offline ? b.offline.chapters.slice(0, n) : [];
+  const progress = () => { downloads.set(b.id, { i: chapters.length, n }); refreshDownloadUI(b); };
+  progress();
   try {
-    const chapters = [];
-    for (let i = 0; i < b.chapters.length; i++) {
+    for (let i = chapters.length; i < n; i++) {
       const c = b.chapters[i];
-      btn.textContent = `下載中 ${i + 1}/${b.chapters.length}`;
-      const fromDrive = b.source === 'drive';
-      const mp3 = fromDrive ? await drive.mp3(b, i) : await (await fetch(BOOKS_BASE + encPath(c.mp3))).blob();
+      const mp3 = fromDrive ? await drive.fetchMp3(b, i) : await fetchOk(BOOKS_BASE + encPath(c.mp3), 'blob');
       const mp3Key = `${b.id}/${i}.mp3`;
       await idb.putFile(mp3Key, mp3);
       let vttKey = null;
       if (c.vtt) {
         vttKey = `${b.id}/${i}.vtt`;
-        await idb.putFile(vttKey, fromDrive ? await drive.vtt(b, i) : await (await fetch(BOOKS_BASE + encPath(c.vtt))).text());
+        await idb.putFile(vttKey, fromDrive ? await drive.vtt(b, i) : await fetchOk(BOOKS_BASE + encPath(c.vtt), 'text'));
       }
-      chapters.push({ title: c.title, duration: c.duration, mp3Key, vttKey });
+      chapters.push({ title: c.title, duration: c.duration, mp3Key, vttKey, bytes: mp3.size });
+      const rec = { id: b.id, title: b.title, total: b.total, chapters: [...chapters], savedAt: Date.now() };
+      await idb.putBook(rec);
+      for (const x of [b, state.book, ...state.books]) if (x && x.id === b.id && x.source !== 'local') x.offline = rec;
+      progress();
     }
-    const rec = { id: b.id, title: b.title, total: b.total, chapters, savedAt: Date.now() };
-    await idb.putBook(rec);
     if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
-    b.offline = rec;
-    toast('已下載，可離線收聽');
+    toast(`「${b.title}」已下載，可離線收聽`);
   } catch (e) {
-    if (e instanceof DriveAuthError) { $('dlgChapters').close(); onDriveExpired(); return; }
-    toast('下載失敗：' + e.message, 4000);
+    downloads.delete(b.id);
+    refreshDownloadUI(b);
+    if (e instanceof DriveAuthError) { if ($('dlgChapters').open) $('dlgChapters').close(); onDriveExpired(); return; }
+    toast(`下載中斷：${e.message}。已下載的 ${chapters.length} 章會保留，再按一次會接著下載。`, 5000);
+    return;
   }
-  renderOfflineBox();
+  downloads.delete(b.id);
+  refreshDownloadUI(b);
 }
 
 async function removeOffline(b) {
-  const off = b.source === 'local' ? b : b.offline;
+  if (downloads.has(b.id)) return;
+  const off = offlineOf(b);
+  if (!off) return;
   if (!confirm(`從這台裝置移除「${b.title}」的離線檔？${b.source === 'local' && !b.server ? '\n（這本書沒有伺服器版本，移除後需重新匯入）' : ''}`)) return;
-  for (const c of off.chapters) { await idb.delFile(c.mp3Key); if (c.vttKey) await idb.delFile(c.vttKey); }
+  await idb.delBookFiles(off);
   await idb.delBook(b.id);
   $('dlgChapters').close();
   toast('已移除離線檔');
   if (b.source === 'local' && !b.server) { audio.pause(); audio.removeAttribute('src'); state.book = null; showView('library'); }
   await loadLibrary();
   if (state.book) state.book = state.books.find((x) => x.id === state.book.id) || state.book;
+}
+
+/* ---------------- 書籤與筆記（畫面） ---------------- */
+let noteCtx = null; // 正在編輯的書籤
+
+// 在某一句加書籤；已經有書籤就改成編輯
+function openNoteDialog(cueIndex) {
+  const b = state.book;
+  if (!b || !state.cues.length || $('dlgNote').open) return;
+  const i = cueIndex != null ? cueIndex : Math.max(0, findCue(audio.currentTime));
+  const c = state.cues[i];
+  if (!c) return;
+  const existing = notes.list(b.id).find((n) => n.ch === state.ch && findCue(n.t + 0.05) === i);
+  noteCtx = existing ? { ...existing } : { id: newId(), ch: state.ch, t: c.start, chTitle: b.chapters[state.ch].title, text: c.text, note: '' };
+  showNoteDialog(!!existing);
+}
+function showNoteDialog(isEdit) {
+  $('noteHead').textContent = isEdit ? '編輯書籤' : '加書籤';
+  $('noteWhere').textContent = `${chapterTitle(state.book, noteCtx)} · ${fmt(noteCtx.t)}`;
+  $('noteQuote').textContent = noteCtx.text;
+  $('noteText').value = noteCtx.note || '';
+  $('btnNoteDelete').hidden = !isEdit;
+  $('dlgNote').showModal();
+}
+const chapterTitle = (b, n) => (b.chapters[n.ch] ? b.chapters[n.ch].title : n.chTitle || `第 ${n.ch + 1} 章`);
+
+function renderNotes() {
+  const b = state.book, box = $('notesList'), list = notes.list(b.id);
+  $('notesTitle').textContent = `書籤與筆記（${list.length}）`;
+  $('btnExport').disabled = !list.length;
+  box.textContent = '';
+  if (!list.length) {
+    box.appendChild(mk('p', 'hint', '還沒有書籤。播放時按下方的「＋書籤」，或長按字幕裡的任何一句（電腦上按右鍵），就能把那一句存起來並寫筆記。'));
+    return;
+  }
+  let lastCh = -1;
+  for (const n of list) {
+    if (n.ch !== lastCh) { box.appendChild(mk('h3', 'notes-ch', chapterTitle(b, n))); lastCh = n.ch; }
+    const item = mk('div', 'note-item');
+    const go = mk('button', 'note-go');
+    go.append(mk('div', 'note-where', fmt(n.t)), mk('div', 'note-quote', n.text));
+    if (n.note) go.appendChild(mk('div', 'note-text', n.note));
+    go.onclick = () => { $('dlgNotes').close(); jumpTo(n.ch, n.t); };
+    const ed = mk('button', 'icon-btn');
+    ed.setAttribute('aria-label', '編輯這個書籤');
+    ed.innerHTML = '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg>';
+    ed.onclick = () => { noteCtx = { ...n }; showNoteDialog(true); };
+    item.append(go, ed);
+    box.appendChild(item);
+  }
+}
+
+function openNotes() {
+  renderNotes();
+  $('dlgNotes').showModal();
+  sync.pullNotes().then((changed) => { if (changed && $('dlgNotes').open) renderNotes(); });
+}
+
+async function exportNotes() {
+  const b = state.book, list = notes.list(b.id);
+  if (!list.length) return;
+  const out = [`# ${b.title}`, '', `書籤與筆記，共 ${list.length} 則。匯出於 ${new Date().toLocaleString('zh-TW', { hour12: false })}`, ''];
+  let lastCh = -1;
+  for (const n of list) {
+    if (n.ch !== lastCh) { out.push(`## ${chapterTitle(b, n)}`, ''); lastCh = n.ch; }
+    out.push(`> ${n.text}`, `> （${fmt(n.t)}）`, '');
+    if (n.note) out.push(n.note, '');
+  }
+  const name = `${b.title}_筆記.md`.replace(/[\\/:*?"<>|]/g, '_');
+  const file = new File([out.join('\n')], name, { type: 'text/plain' });
+  // 手機：用系統分享（可存到檔案、傳到其他 App）；電腦：直接下載
+  if (matchMedia('(pointer: coarse)').matches && navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: name }); return; }
+    catch (e) { if (e.name === 'AbortError') return; }
+  }
+  const a = mk('a');
+  a.href = URL.createObjectURL(file);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  toast('已匯出 ' + name);
+}
+
+/* ---------------- 全書搜尋 ---------------- */
+// 每章字幕接成一串文字，記下每句的起點，比對到的位置再換回是哪一句、幾秒
+const searchCache = { id: null, chapters: [] };
+
+async function searchIndex(b, onProgress) {
+  if (searchCache.id !== b.id) { searchCache.id = b.id; searchCache.chapters = []; }
+  const todo = [];
+  for (let i = 0; i < b.chapters.length; i++) if (!searchCache.chapters[i]) todo.push(i);
+  let done = b.chapters.length - todo.length, failed = 0;
+  const build = (cues) => {
+    const offs = [];
+    let text = '';
+    for (const c of cues) { offs.push(text.length); text += c.text; }
+    return { cues, offs, text, low: text.toLowerCase() };
+  };
+  // 一次讀 6 章（雲端硬碟一章一個請求）
+  for (let k = 0; k < todo.length; k += 6) {
+    onProgress(done, b.chapters.length);
+    await Promise.all(todo.slice(k, k + 6).map(async (i) => {
+      try {
+        const cues = state.book === b && state.ch === i && state.cues.length ? state.cues : parseVtt(await chapterVtt(b, i));
+        searchCache.chapters[i] = build(cues);
+      } catch (e) {
+        if (e instanceof DriveAuthError) throw e;
+        failed++;
+      }
+      done++;
+    }));
+  }
+  return { chapters: searchCache.chapters, failed };
+}
+
+let searchSeq = 0, searchTimer = null;
+async function runSearch() {
+  clearTimeout(searchTimer);
+  const seq = ++searchSeq;
+  const q = $('searchInput').value.trim().toLowerCase();
+  const box = $('searchResults'), st = $('searchStatus');
+  if (!q) { box.textContent = ''; st.textContent = '輸入關鍵字，搜尋整本書的內容'; return; }
+  const b = state.book;
+  let res;
+  try {
+    res = await searchIndex(b, (i, n) => { if (seq === searchSeq) st.textContent = `讀取字幕中 ${i}/${n} 章……`; });
+  } catch (e) {
+    if (e instanceof DriveAuthError) { $('dlgSearch').close(); onDriveExpired(); return; }
+    st.textContent = '讀取字幕失敗：' + e.message;
+    return;
+  }
+  if (seq !== searchSeq || state.book !== b) return;
+  const MAX = 300;
+  let count = 0;
+  const frag = document.createDocumentFragment();
+  res.chapters.forEach((c, ci) => {
+    if (!c) return;
+    for (let pos = c.low.indexOf(q); pos >= 0; pos = c.low.indexOf(q, pos + q.length)) {
+      if (++count <= MAX) frag.appendChild(searchResult(b, ci, c, pos, q.length));
+    }
+  });
+  box.textContent = '';
+  box.appendChild(frag);
+  st.textContent = (count ? `找到 ${count} 處${count > MAX ? `，只列出前 ${MAX} 處` : ''}` : '沒有找到')
+    + (res.failed ? `（有 ${res.failed} 章字幕讀不到）` : '');
+}
+
+function searchResult(b, ci, c, pos, len) {
+  let lo = 0, hi = c.offs.length - 1, k = 0;
+  while (lo <= hi) { const mid = (lo + hi) >> 1; if (c.offs[mid] <= pos) { k = mid; lo = mid + 1; } else hi = mid - 1; }
+  const cue = c.cues[k];
+  const btn = mk('button', 'result');
+  btn.appendChild(mk('div', 'note-where', `${b.chapters[ci].title} · ${fmt(cue.start)}`));
+  const s = Math.max(0, pos - 20), e = Math.min(c.text.length, pos + len + 40);
+  const snip = mk('div', 'result-snip');
+  snip.append((s > 0 ? '…' : '') + c.text.slice(s, pos), mk('mark', '', c.text.slice(pos, pos + len)), c.text.slice(pos + len, e) + (e < c.text.length ? '…' : ''));
+  btn.appendChild(snip);
+  btn.onclick = () => { $('dlgSearch').close(); jumpTo(ci, cue.start); };
+  return btn;
+}
+
+function openSearch() {
+  $('dlgSearch').showModal();
+  const inp = $('searchInput');
+  inp.focus();
+  inp.select();
+  if (inp.value.trim()) runSearch();
 }
 
 /* ---------------- 匯入（zip / 多檔 / 資料夾） ---------------- */
@@ -794,7 +1156,7 @@ async function importEntries(entries, fallbackName) {
     const titles = bookMeta && bookMeta.chapters ? Object.fromEntries(bookMeta.chapters.map((c) => [c.file, c.title])) : {};
     // 同一本書重複匯入：先清掉舊檔
     const old = (await idb.allBooks()).find((b) => b.id === name);
-    if (old) for (const c of old.chapters) { await idb.delFile(c.mp3Key); if (c.vttKey) await idb.delFile(c.vttKey); }
+    if (old) await idb.delBookFiles(old);
     const chapters = [];
     for (let i = 0; i < mp3s.length; i++) {
       const m = mp3s[i], stem = m.name.replace(/\.mp3$/i, '');
@@ -923,20 +1285,16 @@ setInterval(() => {
   saveProgress();
   if (++syncTick % 6 === 0) sync.push(); // 播放中每 30 秒同步一次
 }, 5000);
-window.addEventListener('pagehide', () => { saveProgress(); sync.push(); });
+window.addEventListener('pagehide', () => { saveProgress(); sync.push(); notes.flush(); });
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { saveProgress(); sync.push(); return; }
+  if (document.hidden) { saveProgress(); sync.push(); notes.flush(); return; }
+  if (sync.ready) sync.pullNotes();
   // 回到這個分頁或 App：若沒在播放，拿其他裝置的最新進度
   if (audio.paused && sync.ready) {
     sync.pull().then((ch) => {
       if (!ch.length) return;
       if (!$('viewLibrary').hidden) renderLibrary();
-      else if (state.book && ch.includes(state.book.id)) {
-        const p = store.get('progress:' + state.book.id);
-        toast('已接續其他裝置的進度');
-        if (p.ch !== state.ch) loadChapter(Math.min(p.ch, state.book.chapters.length - 1), p.t, false);
-        else if (audio.duration) { audio.currentTime = p.t; updateActive(true); }
-      }
+      else if (state.book && ch.includes(state.book.id)) applyRemoteProgress(state.book);
     });
   }
 });
@@ -954,7 +1312,8 @@ $('btnRate').onclick = () => {
 $('btnSleep').onclick = () => $('dlgSleep').showModal();
 document.querySelectorAll('[data-sleep]').forEach((b) => (b.onclick = () => { $('dlgSleep').close(); setSleep(b.dataset.sleep); }));
 document.querySelectorAll('[data-close]').forEach((b) => (b.onclick = () => b.closest('dialog').close()));
-document.querySelectorAll('dialog').forEach((d) => d.addEventListener('click', (e) => { if (e.target === d) d.close(); }));
+// 點對話框外面關閉（寫筆記的對話框除外，免得打到一半的字不見）
+document.querySelectorAll('dialog:not(#dlgNote)').forEach((d) => d.addEventListener('click', (e) => { if (e.target === d) d.close(); }));
 $('btnBack').onclick = () => { saveProgress(); showView('library'); renderLibrary(); };
 $('btnChapters').onclick = openChapters;
 $('btnImport').onclick = () => $('dlgImport').showModal();
@@ -968,7 +1327,38 @@ const seekEl = $('seek');
 seekEl.addEventListener('input', () => { seeking = true; paintSeek(); $('tCur').textContent = fmt((seekEl.value / 1000) * (audio.duration || 0)); });
 seekEl.addEventListener('change', () => { if (audio.duration) audio.currentTime = (seekEl.value / 1000) * audio.duration; seeking = false; });
 
-$('transcript').addEventListener('click', (e) => {
+// 長按（或電腦按右鍵）某一句 → 加書籤；短按 → 跳到那一句
+const tr = $('transcript');
+let pressTimer = null, pressXY = null, suppressClick = false;
+const cancelPress = () => { clearTimeout(pressTimer); pressTimer = null; };
+tr.addEventListener('pointerdown', (e) => {
+  suppressClick = false;
+  const el = e.target.closest('.cue');
+  if (!el || e.button > 0) return;
+  pressXY = [e.clientX, e.clientY];
+  cancelPress();
+  pressTimer = setTimeout(() => {
+    pressTimer = null;
+    suppressClick = true;
+    if (navigator.vibrate) navigator.vibrate(15);
+    openNoteDialog(+el.dataset.i);
+  }, 550);
+});
+tr.addEventListener('pointermove', (e) => {
+  if (pressTimer && Math.hypot(e.clientX - pressXY[0], e.clientY - pressXY[1]) > 10) cancelPress();
+});
+tr.addEventListener('pointerup', cancelPress);
+tr.addEventListener('pointercancel', cancelPress);
+tr.addEventListener('contextmenu', (e) => {
+  const el = e.target.closest('.cue');
+  if (!el) return;
+  e.preventDefault();
+  cancelPress();
+  openNoteDialog(+el.dataset.i);
+});
+
+tr.addEventListener('click', (e) => {
+  if (suppressClick) { suppressClick = false; return; }
   const el = e.target.closest('.cue');
   if (!el) return;
   audio.currentTime = state.cues[+el.dataset.i].start + 0.01;
@@ -991,11 +1381,38 @@ function setFont(delta) {
 $('btnFontDown').onclick = () => setFont(-1);
 $('btnFontUp').onclick = () => setFont(1);
 
+$('btnMark').onclick = () => openNoteDialog();
+$('btnNotes').onclick = openNotes;
+$('btnSearch').onclick = openSearch;
+$('btnExport').onclick = exportNotes;
+$('btnNoteSave').onclick = () => {
+  const isEdit = !$('btnNoteDelete').hidden;
+  notes.put(state.book.id, { ...noteCtx, note: $('noteText').value.trim() });
+  $('dlgNote').close();
+  toast(isEdit ? '書籤已更新' : '已加書籤');
+  if ($('dlgNotes').open) renderNotes();
+};
+$('btnNoteDelete').onclick = () => {
+  if (!confirm('刪除這個書籤和筆記？')) return;
+  notes.remove(state.book.id, noteCtx.id);
+  $('dlgNote').close();
+  toast('書籤已刪除');
+  if ($('dlgNotes').open) renderNotes();
+};
+$('searchInput').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(runSearch, 300); });
+$('searchInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); runSearch(); } });
+
+window.addEventListener('storage', (e) => { if (e.key === 'notes') { notes.cache = null; markCues(); } }); // 另一個分頁改了筆記
+window.addEventListener('online', () => { if (!$('viewLibrary').hidden) loadLibrary(); else $('netNote').hidden = true; });
+window.addEventListener('offline', () => { $('netNote').hidden = false; });
+
 document.addEventListener('keydown', (e) => {
   if (e.target.matches('input, textarea') || document.querySelector('dialog[open]') || !state.book) return;
   if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
   else if (e.code === 'ArrowLeft') skip(-15);
   else if (e.code === 'ArrowRight') skip(30);
+  else if ((e.key === 'b' || e.key === 'B') && !$('viewReader').hidden) openNoteDialog();
+  else if (e.key === '/' && !$('viewReader').hidden) { e.preventDefault(); openSearch(); }
 });
 
 /* ---------------- 啟動 ---------------- */

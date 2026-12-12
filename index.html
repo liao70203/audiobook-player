@@ -22,6 +22,12 @@
     <p id="pageSub" class="sub"></p>
   </div>
   <div class="topbar-actions">
+    <button id="btnSearch" class="icon-btn" hidden aria-label="全書搜尋" title="全書搜尋">
+      <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg>
+    </button>
+    <button id="btnNotes" class="icon-btn" hidden aria-label="書籤與筆記" title="書籤與筆記">
+      <svg viewBox="0 0 24 24"><path d="M6 4h12v16l-6-4-6 4z"/></svg>
+    </button>
     <button id="btnChapters" class="icon-btn" hidden aria-label="章節">
       <svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
     </button>
@@ -38,7 +44,9 @@
       <span id="driveStatus" class="drive-status"></span>
       <button id="btnDrive" class="pill"></button>
     </div>
+    <p id="netNote" class="net-note" hidden>目前沒有網路：只列出已下載到這台裝置的書。恢復連線後，雲端硬碟的書會再出現。</p>
     <div id="libraryList" class="library"></div>
+    <p id="storageInfo" class="storage-info" hidden></p>
     <div id="libraryEmpty" class="empty" hidden>
       <p class="empty-title">書庫是空的</p>
       <p>按右上角的匯入鈕，選擇雲端硬碟裡的「書名_手機匯入.zip」。<br>在電腦上也可以執行 <code>serve.ps1</code> 直接串流整個書庫。</p>
@@ -69,6 +77,7 @@
   <div class="minor">
     <span id="chapterLabel" class="chapter-label"></span>
     <span class="font-ctrl">
+      <button id="btnMark" class="pill small" aria-label="在目前這句加書籤" title="在目前這句加書籤（長按字幕也可以）">＋書籤</button>
       <button id="btnFontDown" class="pill small" aria-label="字變小">A−</button>
       <button id="btnFontUp" class="pill small" aria-label="字變大">A＋</button>
     </span>
@@ -109,6 +118,43 @@
     <button data-import="dir"><b>選擇資料夾</b><small>電腦版瀏覽器使用，選書的 mp3 資料夾</small></button>
   </div>
   <p class="import-note">匯入的書存在這台裝置的瀏覽器裡，之後不需要網路也能聽。</p>
+</dialog>
+
+<dialog id="dlgNote" class="sheet small-sheet">
+  <div class="sheet-head">
+    <h2 id="noteHead">加書籤</h2>
+    <button class="icon-btn" data-close aria-label="關閉"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </div>
+  <div class="note-body">
+    <div id="noteWhere" class="note-where"></div>
+    <div id="noteQuote" class="note-quote"></div>
+    <textarea id="noteText" placeholder="寫點筆記（可以空白，只當書籤）" aria-label="筆記"></textarea>
+  </div>
+  <div class="sheet-actions">
+    <button id="btnNoteDelete" class="btn danger">刪除</button>
+    <button class="btn" data-close>取消</button>
+    <button id="btnNoteSave" class="btn primary">儲存</button>
+  </div>
+</dialog>
+
+<dialog id="dlgNotes" class="sheet">
+  <div class="sheet-head">
+    <h2 id="notesTitle">書籤與筆記</h2>
+    <button class="icon-btn" data-close aria-label="關閉"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </div>
+  <div id="notesList" class="notes-list"></div>
+  <div class="sheet-foot">
+    <button id="btnExport" class="btn">匯出 Markdown</button>
+  </div>
+</dialog>
+
+<dialog id="dlgSearch" class="sheet">
+  <div class="sheet-head search-head">
+    <input id="searchInput" type="search" placeholder="搜尋整本書" aria-label="搜尋整本書" enterkeyhint="search" autocomplete="off">
+    <button class="icon-btn" data-close aria-label="關閉"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  </div>
+  <p id="searchStatus" class="search-status">輸入關鍵字，搜尋整本書的內容</p>
+  <div id="searchResults" class="search-results"></div>
 </dialog>
 
 <div id="toast" class="toast" hidden></div>

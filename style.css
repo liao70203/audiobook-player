@@ -70,6 +70,18 @@ main { flex: 1; overflow: auto; position: relative; }
 .drive-icon { width: 20px; height: 20px; color: var(--muted); flex-shrink: 0; }
 .drive-status { flex: 1; color: var(--muted); min-width: 0; }
 .drive-bar .pill { white-space: nowrap; }
+.book { cursor: pointer; }
+.book:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.book .side { display: grid; gap: 8px; justify-items: end; }
+.dl-btn {
+  display: flex; align-items: center; gap: 4px; font-size: 13px; white-space: nowrap;
+  color: var(--accent-text); border: 1px solid var(--accent); border-radius: 999px; padding: 4px 10px 4px 7px;
+}
+.dl-btn svg { width: 16px; height: 16px; }
+.dl-btn:disabled { color: var(--muted); border-color: var(--line); cursor: default; }
+.dl-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.net-note { margin: 0 0 14px; padding: 10px 14px; border: 1px dashed var(--accent); border-radius: 12px; font-size: 14px; color: var(--accent-text); line-height: 1.6; }
+.storage-info { margin: 18px 0 0; text-align: center; font-size: 12px; color: var(--muted); }
 .empty { text-align: center; color: var(--muted); padding: 60px 20px; line-height: 1.8; }
 .empty-title { font-size: 18px; color: var(--ink); }
 
@@ -81,6 +93,9 @@ main { flex: 1; overflow: auto; position: relative; }
 .cue:hover { text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 4px; }
 .cue.done { color: var(--read); }
 .cue.active { background: var(--hl); color: var(--ink); box-shadow: 0 0 0 3px var(--hl); -webkit-box-decoration-break: clone; box-decoration-break: clone; }
+.cue.marked, .cue.marked:hover { text-decoration: underline dotted var(--accent); text-decoration-thickness: 2px; text-underline-offset: 6px; }
+/* 手機上長按是加書籤，不要跳出系統的選字選單 */
+@media (pointer: coarse) { .transcript { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; } }
 .follow {
   position: sticky; bottom: 12px; left: 50%; transform: translateX(-50%); display: block; margin: 0 auto;
   background: var(--pop); color: var(--ink); padding: 10px 16px; border-radius: 999px; font-size: 14px;
@@ -118,7 +133,7 @@ input[type=range]:focus-visible { outline: 2px solid var(--accent-text); border-
 
 /* ---------- sheets ---------- */
 .sheet {
-  border: 0; padding: 0; width: min(520px, 100vw); max-height: 80vh; border-radius: 16px;
+  border: 0; padding: 0; width: min(560px, 100vw); max-height: 80vh; border-radius: 16px;
   outline: 1px solid var(--line); outline-offset: -1px; background: var(--surface); color: var(--ink); box-shadow: 0 20px 60px rgba(0,0,0,.3);
 }
 .sheet::backdrop { background: rgba(0,0,0,.7); }
@@ -132,6 +147,45 @@ input[type=range]:focus-visible { outline: 2px solid var(--accent-text); border-
 .chapter-list .pending { color: var(--muted); padding: 12px 20px; font-size: 14px; }
 .offline-box { padding: 12px 20px 18px; border-top: 1px solid var(--line); font-size: 14px; color: var(--muted); display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .offline-box button { border: 1px solid var(--accent); color: var(--accent-text); border-radius: 999px; padding: 6px 14px; white-space: nowrap; }
+.offline-box button.quiet { border-color: var(--line); color: var(--muted); }
+.offline-box button:disabled { border-color: var(--line); color: var(--muted); cursor: default; }
+.offline-btns { display: flex; gap: 8px; flex-shrink: 0; }
+
+/* ---------- 書籤與筆記、搜尋 ---------- */
+.note-body { display: grid; gap: 12px; padding: 16px 20px; }
+.note-where { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; margin-bottom: 4px; }
+.note-quote { font: 16px/1.75 var(--serif); color: var(--ink); border-left: 3px solid var(--accent); padding-left: 10px; }
+.note-text { margin-top: 8px; font-size: 14px; line-height: 1.7; color: var(--text); white-space: pre-wrap; }
+.note-body textarea {
+  width: 100%; min-height: 110px; resize: vertical; padding: 10px 12px; border-radius: 10px;
+  background: var(--bg); color: var(--ink); border: 1px solid var(--line); font: 15px/1.6 var(--sans);
+}
+.note-body textarea:focus { outline: 2px solid var(--accent); outline-offset: 0; }
+.sheet-actions { display: flex; gap: 10px; justify-content: flex-end; padding: 0 20px 18px; }
+.btn { border: 1px solid var(--line); border-radius: 999px; padding: 8px 18px; font-size: 14px; }
+.btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 600; }
+.btn.danger { margin-right: auto; color: #e3a69e; border-color: #5c302b; }
+.btn:disabled { opacity: .45; cursor: default; }
+.notes-ch { margin: 0; padding: 14px 20px 4px; font: 600 14px var(--sans); color: var(--accent-text); }
+.note-item { display: flex; align-items: flex-start; border-bottom: 1px solid var(--line); }
+.note-go { flex: 1; min-width: 0; text-align: left; padding: 10px 4px 12px 20px; }
+.note-go:hover .note-quote { color: var(--accent-text); }
+.note-item .icon-btn { flex-shrink: 0; margin: 6px 8px 0 0; color: var(--muted); }
+.note-item .icon-btn svg { width: 20px; height: 20px; }
+.sheet-foot { position: sticky; bottom: 0; display: flex; justify-content: flex-end; padding: 12px 20px 16px; border-top: 1px solid var(--line); background: var(--surface); }
+.hint { margin: 0; padding: 18px 20px; font-size: 14px; line-height: 1.8; color: var(--muted); }
+.search-head { gap: 8px; padding-left: 14px; }
+.search-head input {
+  flex: 1; min-width: 0; height: 42px; padding: 0 14px; border-radius: 999px;
+  background: var(--bg); color: var(--ink); border: 1px solid var(--line); font: 16px var(--sans);
+}
+.search-head input:focus { outline: 2px solid var(--accent); outline-offset: 0; }
+.search-status { margin: 0; padding: 10px 20px 6px; font-size: 13px; color: var(--muted); }
+.result { display: block; width: 100%; text-align: left; padding: 10px 20px 12px; border-bottom: 1px solid var(--line); }
+.result:hover .result-snip { color: var(--ink); }
+.result-snip { font: 15px/1.75 var(--serif); color: var(--text); }
+.result-snip mark { background: var(--hl); color: var(--accent-text); box-shadow: 0 0 0 2px var(--hl); border-radius: 2px; }
 .sleep-options { display: grid; padding: 8px; }
 .sleep-options button { padding: 14px 12px; text-align: left; border-radius: 10px; }
 .sleep-options button:hover { color: var(--accent-text); }
